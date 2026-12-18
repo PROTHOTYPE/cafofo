@@ -1,4 +1,12 @@
-import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useRef,
+  useState,
+  type DragEvent,
+  type FormEvent,
+} from "react";
 import * as ContextMenu from "@radix-ui/react-context-menu";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Popover from "@radix-ui/react-popover";
@@ -8,6 +16,7 @@ import {
   onIncomingChatNotification,
   onIncomingDmNotification,
   onIncomingFriendRequest,
+  sanitizeTrustedMediaUrl,
   useAuthStore,
   useChatStore,
   useFriendsStore,
@@ -51,7 +60,6 @@ import { AuthScreen } from "./components/AuthScreen";
 import { ChatPanel } from "./components/ChatPanel";
 import { DirectChatPanel } from "./components/DirectChatPanel";
 import { FriendsHubPanel } from "./components/FriendsHubPanel";
-import { ImageCropperModal } from "./components/ImageCropperModal";
 import { IncomingCallOverlay } from "./components/IncomingCallOverlay";
 import { MusicAudioEngine } from "./components/MusicAudioEngine";
 import {
@@ -59,16 +67,12 @@ import {
   MemberContextMenuContent,
   MemberInspectAndKickDialogs,
 } from "./components/MemberContextMenu";
-import {
-  MembersPresencePanel,
-  ServerRolesManagerDialog,
-} from "./components/MembersPresencePanel";
+import { MembersPresencePanel } from "./components/MembersPresencePanel";
 import { Modal } from "./components/Modal";
 import {
   AvatarWithFrame,
   type ProfileCardData,
 } from "./components/ProfileCardPreview";
-import { ProfileEditorModal } from "./components/ProfileEditorModal";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { VoiceControlsPanel } from "./components/VoiceControlsPanel";
 import { WindowTitlebar } from "./components/WindowTitlebar";
@@ -80,7 +84,12 @@ import {
   saveCustomGamesToStorage,
   useGameIcons,
 } from "./lib/gameIcons";
-import { useBrowserRemoteMedia } from "./lib/livekitBrowser";
+import {
+  setAudioBridgeMetricsVisible,
+  setRemoteVideoPaused,
+  useBrowserRemoteMedia,
+} from "./lib/livekitBrowser";
+import { initLowSpecMode, notifyWindowActivity } from "./lib/lowSpecMode";
 import {
   createVoiceSoundCallbacks,
   playChatMessageSound,
@@ -93,9 +102,25 @@ import {
   listenGamePresenceChanged,
   setGameCatalog,
   syncCustomGames,
+  trimDesktopMemory,
 } from "./lib/tauri";
-import { preloadWebRnnoise } from "./lib/webRnnoiseProcessor";
 import { useAppUpdater } from "./lib/updater";
+
+const ImageCropperModal = lazy(() =>
+  import("./components/ImageCropperModal").then((m) => ({
+    default: m.ImageCropperModal,
+  })),
+);
+const ProfileEditorModal = lazy(() =>
+  import("./components/ProfileEditorModal").then((m) => ({
+    default: m.ProfileEditorModal,
+  })),
+);
+const ServerRolesManagerDialog = lazy(() =>
+  import("./components/ServerRolesManagerDialog").then((m) => ({
+    default: m.ServerRolesManagerDialog,
+  })),
+);
 
 const EMPTY_CHANNELS: ChannelRow[] = [];
 const EMPTY_MEMBERS: ServerMemberWithProfile[] = [];
@@ -259,9 +284,6 @@ export function App() {
   const [copiedInvite, setCopiedInvite] = useState(false);
 
   useEffect(() => {
-    if (!isTauriRuntime()) {
-      preloadWebRnnoise();
-    }
     configureVoice({
       signalingUrl: getDefaultSignalingUrl(import.meta.env.VITE_SIGNALING_URL),
       transport: createTauriVoiceTransport(),
@@ -592,43 +614,44 @@ export function App() {
       totalUnreadCount > 0 ? `(${totalUnreadCount}) Cafofo` : "Cafofo";
   }, [totalUnreadCount]);
 
-  // Pausa animações CSS e repaints quando a janela está minimizada/na bandeja
-  useEffect(() => {
-    if (typeof document === "undefined") return;
-    const syncVisibility = () => {
-      document.documentElement.classList.toggle(
-        "cafofo-window-hidden",
-        document.hidden,
-      );
-    };
-    syncVisibility();
-    document.addEventListener("visibilitychange", syncVisibility);
-    return () => {
-      document.removeEventListener("visibilitychange", syncVisibility);
-      document.documentElement.classList.remove("cafofo-window-hidden");
-    };
-  }, []);
-
+  // Pausa animações CSS, métricas RMS/VAD, prévia local e decode de vídeo remoto quando a janela está minimizada/na bandeja
   useEffect(() => {
     if (typeof window === "undefined" || typeof document === "undefined") return;
-    const setUnfocused = () =>
-      document.documentElement.classList.add("cafofo-window-unfocused");
-    const setFocused = () => {
-      if (!document.hidden) {
-        document.documentElement.classList.remove("cafofo-window-unfocused");
+    initLowSpecMode();
+
+    let wasHidden = false;
+    const syncWindowActivity = (focused: boolean) => {
+      const hidden = document.hidden;
+      document.documentElement.classList.toggle("cafofo-window-hidden", hidden);
+      document.documentElement.classList.toggle(
+        "cafofo-window-unfocused",
+        hidden || !focused,
+      );
+      notifyWindowActivity(focused, hidden);
+      setRemoteVideoPaused("hidden", hidden);
+      setAudioBridgeMetricsVisible(!hidden && focused);
+      if (hidden && !wasHidden) {
+        void trimDesktopMemory();
       }
+      wasHidden = hidden;
     };
-    const onVisibility = () => {
-      if (document.hidden) setUnfocused();
-      else setFocused();
-    };
-    window.addEventListener("blur", setUnfocused);
-    window.addEventListener("focus", setFocused);
+
+    syncWindowActivity(document.hasFocus());
+    const onBlur = () => syncWindowActivity(false);
+    const onFocus = () => syncWindowActivity(true);
+    const onVisibility = () => syncWindowActivity(document.hasFocus());
+
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
-      window.removeEventListener("blur", setUnfocused);
-      window.removeEventListener("focus", setFocused);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisibility);
+      document.documentElement.classList.remove("cafofo-window-hidden");
+      document.documentElement.classList.remove("cafofo-window-unfocused");
+      setRemoteVideoPaused("hidden", false);
+      setAudioBridgeMetricsVisible(true);
     };
   }, []);
 
@@ -1155,9 +1178,13 @@ export function App() {
                                     : "bg-[#101014] hover:bg-[#16161C] text-[#A1A1AA] hover:text-[#FAFAFA] hairline-box"
                                 }`}
                               >
-                                {srv.icon_url ? (
+                                {sanitizeTrustedMediaUrl(srv.icon_url, ["server-icons"]) ? (
                                   <img
-                                    src={srv.icon_url}
+                                    src={
+                                      sanitizeTrustedMediaUrl(srv.icon_url, [
+                                        "server-icons",
+                                      ])!
+                                    }
                                     alt={srv.name}
                                     className="w-full h-full object-cover"
                                   />
@@ -2398,9 +2425,15 @@ export function App() {
                   className="w-9 h-9 rounded-xl bg-[#16161C] border border-white/15 flex items-center justify-center text-[11px] font-bold overflow-hidden shrink-0"
                   style={{ color: chatToast.authorAccentColor }}
                 >
-                  {chatToast.authorAvatarUrl ? (
+                  {sanitizeTrustedMediaUrl(chatToast.authorAvatarUrl, [
+                    "avatars",
+                  ]) ? (
                     <img
-                      src={chatToast.authorAvatarUrl}
+                      src={
+                        sanitizeTrustedMediaUrl(chatToast.authorAvatarUrl, [
+                          "avatars",
+                        ])!
+                      }
                       alt={chatToast.authorName}
                       className="w-full h-full object-cover"
                     />
@@ -2457,32 +2490,32 @@ export function App() {
           }}
         />
 
-        <ImageCropperModal
-          file={serverIconCropTarget?.file ?? null}
-          title={
-            serverIconCropTarget
-              ? `Ícone de ${serverIconCropTarget.serverName}`
-              : "Ícone do Servidor"
-          }
-          subtitle="Enquadre a imagem 1:1 exibida na barra de servidores"
-          shape="rounded"
-          onCancel={() => setServerIconCropTarget(null)}
-          onConfirm={async (croppedFile) => {
-            if (!serverIconCropTarget) return;
-            setSocialError(null);
-            await updateServerIcon(serverIconCropTarget.serverId, croppedFile);
-            setServerIconCropTarget(null);
-          }}
-        />
+        <Suspense fallback={null}>
+          {serverIconCropTarget && (
+            <ImageCropperModal
+              file={serverIconCropTarget.file}
+              title={`Ícone de ${serverIconCropTarget.serverName}`}
+              subtitle="Enquadre a imagem 1:1 exibida na barra de servidores"
+              shape="rounded"
+              onCancel={() => setServerIconCropTarget(null)}
+              onConfirm={async (croppedFile) => {
+                if (!serverIconCropTarget) return;
+                setSocialError(null);
+                await updateServerIcon(serverIconCropTarget.serverId, croppedFile);
+                setServerIconCropTarget(null);
+              }}
+            />
+          )}
 
-        {/* Modal de Personalização de Perfil 50/50 (+ Encerrar Sessão com Confirmação) */}
-        {profileOpen && (
-          <ProfileEditorModal
-            onClose={() => setProfileOpen(false)}
-            onSignOut={handleSignOut}
-            updater={updater}
-          />
-        )}
+          {/* Modal de Personalização de Perfil 50/50 (+ Encerrar Sessão com Confirmação) */}
+          {profileOpen && (
+            <ProfileEditorModal
+              onClose={() => setProfileOpen(false)}
+              onSignOut={handleSignOut}
+              updater={updater}
+            />
+          )}
+        </Suspense>
 
         {/* Modal Centralizado: Criar Servidor */}
         <Modal
@@ -2762,17 +2795,21 @@ export function App() {
           </div>
         </Modal>
 
-        <ServerRolesManagerDialog
-          open={Boolean(rolesManagerServerId)}
-          onOpenChange={(open) => {
-            if (!open) setRolesManagerServerId(null);
-          }}
-          serverId={rolesManagerServerId}
-          serverName={
-            servers.find((s) => s.id === rolesManagerServerId)?.name ??
-            activeServer?.name
-          }
-        />
+        {rolesManagerServerId && (
+          <Suspense fallback={null}>
+            <ServerRolesManagerDialog
+              open={Boolean(rolesManagerServerId)}
+              onOpenChange={(open) => {
+                if (!open) setRolesManagerServerId(null);
+              }}
+              serverId={rolesManagerServerId}
+              serverName={
+                servers.find((s) => s.id === rolesManagerServerId)?.name ??
+                activeServer?.name
+              }
+            />
+          </Suspense>
+        )}
 
         <MemberInspectAndKickDialogs
           activeServerId={activeServerId}

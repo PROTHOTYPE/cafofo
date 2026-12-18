@@ -16,7 +16,10 @@ use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
 use crate::auth::{LiveKitConfig, SupabaseAuth};
-use crate::music::{prepare_music_handler, search_music_handler, stream_music_handler};
+use crate::music::{
+    prepare_music_handler, search_music_handler, stream_music_handler, ytdlp_cookies_configured,
+    ytdlp_pot_configured,
+};
 use crate::state::AppState;
 use crate::ws::ws_handler;
 
@@ -28,6 +31,8 @@ struct HealthResponse {
     grace_period_ms: u64,
     supabase_auth_configured: bool,
     livekit_configured: bool,
+    ytdlp_pot_configured: bool,
+    ytdlp_cookies_configured: bool,
 }
 
 async fn health_handler(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
@@ -43,6 +48,8 @@ async fn health_handler(State(state): State<AppState>) -> (StatusCode, Json<Heal
             supabase_auth_configured: state.auth.is_configured(),
             livekit_configured: !state.livekit.api_key.is_empty()
                 && !state.livekit.api_secret.is_empty(),
+            ytdlp_pot_configured: ytdlp_pot_configured(),
+            ytdlp_cookies_configured: ytdlp_cookies_configured(),
         }),
     )
 }

@@ -1,0 +1,32 @@
+# Template renderizado automaticamente pelo scripts/deploy-oci.ps1 -> infra/oci/livekit.yaml
+# Nunca faça commit do arquivo livekit.yaml gerado (ele contém suas chaves LiveKit).
+
+port: 7880
+bind_addresses:
+  - ""
+
+rtc:
+  tcp_port: 7881
+  port_range_start: 50000
+  port_range_end: 60000
+  use_external_ip: true
+  enable_loopback_candidate: false
+
+turn:
+  enabled: true
+  domain: __CAFOFO_RTC_DOMAIN__
+  udp_port: 3478
+  # TLS TURN na porta 5349 fica desativado por padrão pois exige montar cert/key dedicados.
+  # Para a maioria das redes domésticas BR, ICE UDP (50000-60000) + TCP fallback (7881) + TURN UDP (3478) já resolvem 99% dos NATs.
+  tls_port: 0
+
+room:
+  auto_create: true
+  empty_timeout: 300
+  max_participants: 50
+
+keys:
+  __LIVEKIT_API_KEY__: __LIVEKIT_API_SECRET__
+
+logging:
+  level: info

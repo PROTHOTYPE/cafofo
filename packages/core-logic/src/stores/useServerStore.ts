@@ -15,6 +15,7 @@ import {
 } from "./useAuthStore";
 import {
   AVATAR_MAX_BYTES,
+  validateHexColor,
   validateImageFile,
 } from "../services/profileService";
 import {
@@ -384,7 +385,7 @@ export const useServerStore = create<ServerState>((set, get) => ({
     const supabase = getSupabaseClientOrThrow();
     const cleanName = name.trim().toUpperCase();
     if (!cleanName) throw new Error("Nome do cargo/tag é obrigatório.");
-    const cleanColor = color.trim() || "#B91C1C";
+    const cleanColor = validateHexColor(color) ?? "#B91C1C";
     const existing = get().rolesByServer[serverId] ?? [];
     const nextPos = position ?? existing.length;
 
@@ -423,7 +424,9 @@ export const useServerStore = create<ServerState>((set, get) => ({
       if (!clean) throw new Error("Nome do cargo/tag é obrigatório.");
       patch.name = clean;
     }
-    if (color !== undefined) patch.color = color.trim() || "#B91C1C";
+    if (color !== undefined) {
+      patch.color = validateHexColor(color) ?? "#B91C1C";
+    }
     if (position !== undefined) patch.position = position;
 
     const { data, error } = await supabase

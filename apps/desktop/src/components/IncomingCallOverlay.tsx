@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import {
+  sanitizeTrustedMediaUrl,
   useFriendsStore,
   usePresenceStore,
   useVoiceStore,
@@ -43,6 +44,15 @@ export function IncomingCallOverlay({
 
   if (!incomingCall && !outgoingCall) return null;
 
+  const safeCallerAvatarUrl = sanitizeTrustedMediaUrl(
+    incomingCall?.callerAvatarUrl,
+    ["avatars"],
+  );
+  const safeCalleeAvatarUrl = sanitizeTrustedMediaUrl(
+    outgoingCall?.calleeAvatarUrl,
+    ["avatars"],
+  );
+
   return (
     <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[88] flex flex-col items-center gap-2.5 w-[min(370px,calc(100vw-24px))] pointer-events-none">
       {incomingCall && (
@@ -53,9 +63,9 @@ export function IncomingCallOverlay({
                 className="w-12 h-12 rounded-2xl bg-[#16161C] border border-white/15 flex items-center justify-center text-sm font-bold overflow-hidden animate-radar-pulse-crimson"
                 style={{ color: incomingCall.callerAccentColor }}
               >
-                {incomingCall.callerAvatarUrl ? (
+                {safeCallerAvatarUrl ? (
                   <img
-                    src={incomingCall.callerAvatarUrl}
+                    src={safeCallerAvatarUrl}
                     alt={incomingCall.callerName}
                     className="w-full h-full object-cover"
                   />
@@ -112,9 +122,9 @@ export function IncomingCallOverlay({
         <div className="pointer-events-auto w-full scoped-glass rounded-2xl px-4 py-3 border border-[#B91C1C]/50 shadow-[0_14px_36px_rgba(0,0,0,0.65)] animate-cyber-slide flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-9 h-9 rounded-xl bg-[#16161C] hairline-box flex items-center justify-center text-xs font-bold text-[#EF4444] overflow-hidden shrink-0 animate-pulse">
-              {outgoingCall.calleeAvatarUrl ? (
+              {safeCalleeAvatarUrl ? (
                 <img
-                  src={outgoingCall.calleeAvatarUrl}
+                  src={safeCalleeAvatarUrl}
                   alt={outgoingCall.calleeName}
                   className="w-full h-full object-cover"
                 />
@@ -129,9 +139,11 @@ export function IncomingCallOverlay({
               <div className="font-mono text-[10px] text-[#A1A1AA]">
                 {outgoingCall.status === "ringing"
                   ? "CHAMANDO EM 1:1..."
-                  : outgoingCall.status === "declined"
-                    ? "CHAMADA RECUSADA"
-                    : "SEM RESPOSTA"}
+                  : outgoingCall.status === "busy"
+                    ? "OCUPADO EM OUTRA CALL"
+                    : outgoingCall.status === "declined"
+                      ? "CHAMADA RECUSADA"
+                      : "SEM RESPOSTA"}
               </div>
             </div>
           </div>

@@ -1,8 +1,13 @@
-import { useEffect, useState, type CSSProperties } from "react";
+import type { CSSProperties } from "react";
 import * as Slider from "@radix-ui/react-slider";
-import type { AvatarFrameStyle, ProfileCardTheme } from "@cafofo/core-logic";
+import {
+  sanitizeBannerGradient,
+  sanitizeTrustedMediaUrl,
+  type AvatarFrameStyle,
+  type ProfileCardTheme,
+} from "@cafofo/core-logic";
 import { Gamepad2, Radio, Shield, Sparkles, Volume2 } from "lucide-react";
-import { formatGameElapsedHMS } from "../lib/gameIcons";
+import { ElapsedGameTimer } from "./ElapsedGameTimer";
 
 export function getCardThemeOverlayClass(
   theme?: ProfileCardTheme | null,
@@ -69,6 +74,7 @@ export function AvatarWithFrame({
   borderColor = "rgba(255, 255, 255, 0.14)",
   sizePx = 68,
 }: AvatarWithFrameProps) {
+  const safeAvatarUrl = sanitizeTrustedMediaUrl(avatarUrl, ["avatars"]);
   const inner = (
     <div
       className="w-full h-full overflow-hidden flex items-center justify-center font-bold bg-[#16161C]"
@@ -80,9 +86,9 @@ export function AvatarWithFrame({
             : undefined,
       }}
     >
-      {avatarUrl ? (
+      {safeAvatarUrl ? (
         <img
-          src={avatarUrl}
+          src={safeAvatarUrl}
           alt={initials}
           className="w-full h-full object-cover"
         />
@@ -183,18 +189,6 @@ export function ProfileCardPreview({
   onTestEntrySound,
   isPlayingSound = false,
 }: ProfileCardPreviewProps) {
-  const [nowMs, setNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (!data.activeGameStartedAtMs) return;
-    setNowMs(Date.now());
-    const id = setInterval(() => {
-      if (typeof document !== "undefined" && document.hidden) return;
-      setNowMs(Date.now());
-    }, 1000);
-    return () => clearInterval(id);
-  }, [data.activeGameStartedAtMs]);
-
   const bgColor = data.cardBgColor || "#101014";
   const accentColor = data.cardAccentColor || "#B91C1C";
   const textColor = data.cardTextColor || "#FAFAFA";
@@ -224,10 +218,15 @@ export function ProfileCardPreview({
 
   const stickerLabel = data.customBadgeText?.trim() || roleFallbackBadge;
 
-  const bannerBackgroundImage = data.bannerUrl
-    ? `url(${data.bannerUrl})`
-    : data.bannerGradient
-      ? data.bannerGradient
+  const safeBannerUrl = sanitizeTrustedMediaUrl(data.bannerUrl, ["banners"]);
+  const safeBannerGradient = sanitizeBannerGradient(data.bannerGradient);
+  const safeEntrySoundUrl = sanitizeTrustedMediaUrl(data.entrySoundUrl, [
+    "entrance-sounds",
+  ]);
+  const bannerBackgroundImage = safeBannerUrl
+    ? `url("${safeBannerUrl}")`
+    : safeBannerGradient
+      ? safeBannerGradient
       : `radial-gradient(circle at 25% 20%, ${accentColor}66 0%, transparent 65%), linear-gradient(135deg, ${bannerColor} 0%, #09090B 100%)`;
 
   const themeOverlayClass = getCardThemeOverlayClass(data.cardTheme);
@@ -272,7 +271,7 @@ export function ProfileCardPreview({
           </span>
         </div>
 
-        {data.entrySoundUrl && onTestEntrySound && (
+        {safeEntrySoundUrl && onTestEntrySound && (
           <button
             type="button"
             onClick={onTestEntrySound}
@@ -311,7 +310,7 @@ export function ProfileCardPreview({
               {stickerLabel}
             </span>
 
-            {data.entrySoundUrl && (
+            {safeEntrySoundUrl && (
               <span
                 className="die-cut-sticker"
                 style={{
@@ -399,9 +398,11 @@ export function ProfileCardPreview({
             </div>
             {(data.activeGameStartedAtMs || data.activeGameElapsed) && (
               <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-black/40 border border-white/[0.07] shrink-0">
-                {data.activeGameStartedAtMs
-                  ? formatGameElapsedHMS(data.activeGameStartedAtMs, nowMs)
-                  : data.activeGameElapsed}
+                {data.activeGameStartedAtMs ? (
+                  <ElapsedGameTimer startedAtMs={data.activeGameStartedAtMs} />
+                ) : (
+                  data.activeGameElapsed
+                )}
               </span>
             )}
           </div>

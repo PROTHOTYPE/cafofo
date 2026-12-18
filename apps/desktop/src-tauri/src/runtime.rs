@@ -1,118 +1,89 @@
 use std::io::Cursor;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar};
 use std::thread;
 use std::time::Duration;
 
 use cafofo_audio_engine::{
-    list_input_devices, AudioDeviceInfo, AudioMetrics, LoopbackMode, MicrophoneCapture,
-    MicrophoneConfig, ProcessLoopbackCapture, ProcessLoopbackConfig, PushToTalkConfig,
-    PushToTalkMonitor, DENOISE_FRAME_SIZE, TARGET_SAMPLE_RATE_HZ,
+    list_input_devices, AudioDeviceInfo, AudioMetrics, LoopbackMode, LoopbackTargetMode,
+    MicrophoneCapture, MicrophoneConfig, ProcessLoopbackCapture, ProcessLoopbackConfig,
+    PushToTalkConfig, PushToTalkMonitor, DENOISE_FRAME_SIZE,
 };
 use cafofo_game_detector::{
     spawn_detection_loop, ActiveGameSession, DetectedProcess, GameDetector, KnownGameEntry,
 };
 use cafofo_protocol::GamePresenceUpdate;
-use cafofo_screen_capture::{
-    bgra_to_i420, enumerate_visible_windows, CaptureConfig, WgcWindowCapturer, WindowInfo,
-};
-use livekit::options::{AudioEncoding, TrackPublishOptions, VideoCodec, VideoEncoding};
-use livekit::prelude::*;
-use livekit::webrtc::audio_frame::AudioFrame;
-use livekit::webrtc::audio_source::native::NativeAudioSource;
-use livekit::webrtc::audio_source::AudioSourceOptions;
-use livekit::webrtc::video_frame::{I420Buffer, VideoFrame, VideoRotation};
-use livekit::webrtc::video_source::native::NativeVideoSource;
-use livekit::webrtc::video_source::{RtcVideoSource, VideoResolution};
+use cafofo_screen_capture::{enumerate_visible_windows, WindowInfo};
 use ringbuf::traits::{Consumer, Observer};
 use rodio::{Decoder, OutputStream, Sink};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
+use crate::audio_bridge::{
+    encode_loopback_frame, encode_mic_frame, AudioBridgeInfo, LocalAudioBridge,
+};
+
 const MAX_ENTRY_SOUND_DOWNLOAD_BYTES: usize = 1_048_576;
+/// 20 ms mono at 48 kHz = 960 i16 samples (aligned with Opus 20 ms framing => 50 pkt/s).
+const MIC_20MS_MONO_SAMPLES: usize = DENOISE_FRAME_SIZE * 2;
+/// 20 ms stereo at 48 kHz = 960 frames * 2 channels = 1920 i16 samples (3840 bytes).
+const LOOPBACK_20MS_STEREO_SAMPLES: usize = DENOISE_FRAME_SIZE * 2 * 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AudioStatus {
-    pub connected: bool,
-    pub muted: bool,
-    pub deafened: bool,
-    pub rnnoise_enabled: bool,
-    pub ptt_key: Option<u16>,
-    pub ptt_active: bool,
-    pub rms_level: f32,
-    pub vad_probability: f32,
-    pub sharing_window_hwnd: Option<isize>,
-    pub loopback_mode: Option<LoopbackMode>,
+pub struct PttStateEvent {
+    pub active: bool,
 }
 
-struct ActiveMicPipeline {
+struct ActiveNativeMic {
     stop_flag: Arc<AtomicBool>,
+    data_ready: Arc<(std::sync::Mutex<()>, Condvar)>,
     thread_handle: Option<thread::JoinHandle<()>>,
-    pump_task: JoinHandle<()>,
-    metrics: Arc<AudioMetrics>,
+    _metrics: Arc<AudioMetrics>,
 }
 
-impl ActiveMicPipeline {
+impl ActiveNativeMic {
     fn stop(mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
-        self.pump_task.abort();
+        self.data_ready.1.notify_all();
         if let Some(handle) = self.thread_handle.take() {
             let _ = handle.join();
         }
     }
 }
 
-struct ActiveScreenShare {
-    hwnd: isize,
-    loopback_mode: Option<LoopbackMode>,
-    video_track_sid: TrackSid,
-    audio_track_sid: Option<TrackSid>,
+struct ActiveWasapiLoopback {
+    mode: LoopbackMode,
     stop_flag: Arc<AtomicBool>,
-    video_thread: Option<thread::JoinHandle<()>>,
-    audio_thread: Option<thread::JoinHandle<()>>,
-    video_pump_task: JoinHandle<()>,
-    audio_pump_task: Option<JoinHandle<()>>,
+    data_ready: Arc<(std::sync::Mutex<()>, Condvar)>,
+    thread_handle: Option<thread::JoinHandle<()>>,
 }
 
-impl ActiveScreenShare {
-    async fn stop(mut self, room: &Room) {
+impl ActiveWasapiLoopback {
+    fn stop(mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
-        self.video_pump_task.abort();
-        if let Some(task) = self.audio_pump_task.take() {
-            task.abort();
-        }
-        if let Some(handle) = self.video_thread.take() {
+        self.data_ready.1.notify_all();
+        if let Some(handle) = self.thread_handle.take() {
             let _ = handle.join();
-        }
-        if let Some(handle) = self.audio_thread.take() {
-            let _ = handle.join();
-        }
-
-        let local = room.local_participant();
-        let _ = local.unpublish_track(&self.video_track_sid).await;
-        if let Some(audio_sid) = self.audio_track_sid {
-            let _ = local.unpublish_track(&audio_sid).await;
         }
     }
 }
 
-struct VoiceRoomSession {
-    room: Arc<Room>,
-    events_task: JoinHandle<()>,
-    mic_track_sid: TrackSid,
-    mic_pipeline: ActiveMicPipeline,
-    screen_share: Option<ActiveScreenShare>,
-}
-
 pub struct CafofoRuntime {
+    audio_bridge: Arc<LocalAudioBridge>,
     muted: Arc<AtomicBool>,
     deafened: Arc<AtomicBool>,
     rnnoise_enabled: Arc<AtomicBool>,
-    ptt: Arc<PushToTalkMonitor>,
-    session: Mutex<Option<VoiceRoomSession>>,
+    mic_test_mode: Arc<AtomicBool>,
+    vad_gate_threshold_bits: Arc<AtomicU32>,
+    input_gain_bits: Arc<AtomicU32>,
+    ptt_enabled: Arc<AtomicBool>,
+    ptt_pressed: Arc<AtomicBool>,
+    ptt_monitor: std::sync::Mutex<Option<PushToTalkMonitor>>,
+    native_mic: Mutex<Option<ActiveNativeMic>>,
+    wasapi_loopback: Mutex<Option<ActiveWasapiLoopback>>,
     detector: Arc<Mutex<GameDetector>>,
     detection_task: Mutex<Option<JoinHandle<()>>>,
     custom_games_path: Mutex<Option<PathBuf>>,
@@ -128,11 +99,18 @@ impl Default for CafofoRuntime {
 impl CafofoRuntime {
     pub fn new() -> Self {
         Self {
+            audio_bridge: Arc::new(LocalAudioBridge::new()),
             muted: Arc::new(AtomicBool::new(false)),
             deafened: Arc::new(AtomicBool::new(false)),
             rnnoise_enabled: Arc::new(AtomicBool::new(true)),
-            ptt: Arc::new(PushToTalkMonitor::start(PushToTalkConfig::default())),
-            session: Mutex::new(None),
+            mic_test_mode: Arc::new(AtomicBool::new(false)),
+            vad_gate_threshold_bits: Arc::new(AtomicU32::new(0.35f32.to_bits())),
+            input_gain_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            ptt_enabled: Arc::new(AtomicBool::new(false)),
+            ptt_pressed: Arc::new(AtomicBool::new(false)),
+            ptt_monitor: std::sync::Mutex::new(None),
+            native_mic: Mutex::new(None),
+            wasapi_loopback: Mutex::new(None),
             detector: Arc::new(Mutex::new(GameDetector::default())),
             detection_task: Mutex::new(None),
             custom_games_path: Mutex::new(None),
@@ -141,6 +119,313 @@ impl CafofoRuntime {
                 .build()
                 .expect("failed to build reqwest client"),
         }
+    }
+
+    pub fn init_ptt_monitor(&self, app: AppHandle) {
+        let mut guard = match self.ptt_monitor.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if guard.is_some() {
+            return;
+        }
+        let ptt_pressed = Arc::clone(&self.ptt_pressed);
+        let monitor = PushToTalkMonitor::start_with_callback(
+            PushToTalkConfig::default(),
+            Some(move |active: bool| {
+                ptt_pressed.store(active, Ordering::Release);
+                let _ = app.emit("ptt-state-changed", PttStateEvent { active });
+            }),
+        );
+        *guard = Some(monitor);
+    }
+
+    pub fn set_push_to_talk_config(&self, vk_code: Option<u16>, in_voice_call: bool) {
+        self.ptt_enabled.store(vk_code.is_some(), Ordering::Release);
+        if vk_code.is_none() || !in_voice_call {
+            self.ptt_pressed.store(false, Ordering::Release);
+        }
+        if let Ok(guard) = self.ptt_monitor.lock() {
+            if let Some(monitor) = guard.as_ref() {
+                monitor.set_key(vk_code);
+                monitor.set_active_in_call(in_voice_call);
+            }
+        }
+    }
+
+    pub async fn audio_bridge_info(&self) -> Result<AudioBridgeInfo, String> {
+        self.audio_bridge.info().await
+    }
+
+    pub async fn start_native_mic(
+        &self,
+        device_id: Option<String>,
+        rnnoise_enabled: bool,
+        vad_gate_threshold: Option<f32>,
+        input_gain: Option<f32>,
+    ) -> Result<(), String> {
+        let _ = self.audio_bridge.info().await?;
+        self.stop_native_mic().await;
+
+        self.rnnoise_enabled
+            .store(rnnoise_enabled, Ordering::Relaxed);
+        if let Some(t) = vad_gate_threshold {
+            self.vad_gate_threshold_bits
+                .store(t.clamp(0.0, 0.95).to_bits(), Ordering::Relaxed);
+        }
+        if let Some(g) = input_gain {
+            self.input_gain_bits
+                .store(g.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
+        }
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let muted = Arc::clone(&self.muted);
+        let deafened = Arc::clone(&self.deafened);
+        let rnnoise = Arc::clone(&self.rnnoise_enabled);
+        let mic_test = Arc::clone(&self.mic_test_mode);
+        let vad_gate_bits = Arc::clone(&self.vad_gate_threshold_bits);
+        let gain_bits = Arc::clone(&self.input_gain_bits);
+        let ptt_enabled = Arc::clone(&self.ptt_enabled);
+        let ptt_pressed = Arc::clone(&self.ptt_pressed);
+        let bridge = Arc::clone(&self.audio_bridge);
+
+        type MicInitPayload = (Arc<AudioMetrics>, Arc<(std::sync::Mutex<()>, Condvar)>);
+        let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<MicInitPayload, String>>();
+
+        let thread_handle = thread::Builder::new()
+            .name("cafofo-native-mic".to_string())
+            .spawn(move || {
+                let initial_cfg = MicrophoneConfig {
+                    device_id,
+                    noise_suppression: rnnoise.load(Ordering::Relaxed),
+                    vad_gate_threshold: f32::from_bits(vad_gate_bits.load(Ordering::Relaxed)),
+                    input_gain: f32::from_bits(gain_bits.load(Ordering::Relaxed)),
+                };
+                let mut capture = match MicrophoneCapture::start(initial_cfg) {
+                    Ok(c) => {
+                        let _ = init_tx.send(Ok((
+                            Arc::clone(&c.metrics),
+                            Arc::clone(&c.data_ready),
+                        )));
+                        c
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err.to_string()));
+                        return;
+                    }
+                };
+
+                let mut frame_buf = [0i16; MIC_20MS_MONO_SAMPLES];
+                let silence_buf = [0i16; MIC_20MS_MONO_SAMPLES];
+                let mut seq = 0u32;
+
+                while !stop_clone.load(Ordering::Relaxed) {
+                    let is_test = mic_test.load(Ordering::Relaxed);
+                    let is_muted = !is_test
+                        && (muted.load(Ordering::Relaxed)
+                            || deafened.load(Ordering::Relaxed)
+                            || (ptt_enabled.load(Ordering::Acquire)
+                                && !ptt_pressed.load(Ordering::Acquire)));
+
+                    capture.set_muted(is_muted);
+                    capture.set_noise_suppression(rnnoise.load(Ordering::Relaxed));
+                    capture.set_vad_gate_threshold(f32::from_bits(
+                        vad_gate_bits.load(Ordering::Relaxed),
+                    ));
+                    capture.set_input_gain(f32::from_bits(gain_bits.load(Ordering::Relaxed)));
+
+                    while capture.consumer.occupied_len() >= MIC_20MS_MONO_SAMPLES
+                        && !stop_clone.load(Ordering::Relaxed)
+                    {
+                        let popped = capture.consumer.pop_slice(&mut frame_buf);
+                        if popped == MIC_20MS_MONO_SAMPLES && bridge.has_mic_subscriber() {
+                            seq = seq.wrapping_add(1);
+                            let (rms, vad, payload) = if is_muted {
+                                (0.0, 0.0, &silence_buf[..])
+                            } else {
+                                (
+                                    capture.metrics.rms(),
+                                    capture.metrics.vad(),
+                                    &frame_buf[..],
+                                )
+                            };
+                            bridge.try_send_mic(encode_mic_frame(seq, rms, vad, payload));
+                        }
+                    }
+
+                    if !stop_clone.load(Ordering::Relaxed)
+                        && capture.consumer.occupied_len() < MIC_20MS_MONO_SAMPLES
+                    {
+                        let (lock, cvar) = &*capture.data_ready;
+                        if let Ok(guard) = lock.lock() {
+                            let _ = cvar.wait_timeout(guard, Duration::from_millis(25));
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("failed to spawn native mic thread: {e}"))?;
+
+        let (metrics, data_ready) = init_rx
+            .recv()
+            .map_err(|_| "native mic initialization channel closed".to_string())??;
+
+        let mut guard = self.native_mic.lock().await;
+        *guard = Some(ActiveNativeMic {
+            stop_flag,
+            data_ready,
+            thread_handle: Some(thread_handle),
+            _metrics: metrics,
+        });
+        Ok(())
+    }
+
+    pub async fn stop_native_mic(&self) {
+        let existing = {
+            let mut guard = self.native_mic.lock().await;
+            guard.take()
+        };
+        if let Some(mic) = existing {
+            mic.stop();
+        }
+        self.mic_test_mode.store(false, Ordering::Relaxed);
+        self.audio_bridge.close_mic_subscribers();
+    }
+
+    pub fn update_native_mic_controls(
+        &self,
+        muted: Option<bool>,
+        deafened: Option<bool>,
+        rnnoise_enabled: Option<bool>,
+        vad_gate_threshold: Option<f32>,
+        input_gain: Option<f32>,
+        mic_test_mode: Option<bool>,
+    ) {
+        if let Some(m) = muted {
+            self.muted.store(m, Ordering::Relaxed);
+        }
+        if let Some(d) = deafened {
+            self.deafened.store(d, Ordering::Relaxed);
+            if d {
+                self.muted.store(true, Ordering::Relaxed);
+            }
+        }
+        if let Some(r) = rnnoise_enabled {
+            self.rnnoise_enabled.store(r, Ordering::Relaxed);
+        }
+        if let Some(t) = vad_gate_threshold {
+            self.vad_gate_threshold_bits
+                .store(t.clamp(0.0, 0.95).to_bits(), Ordering::Relaxed);
+        }
+        if let Some(g) = input_gain {
+            self.input_gain_bits
+                .store(g.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
+        }
+        if let Some(test) = mic_test_mode {
+            self.mic_test_mode.store(test, Ordering::Relaxed);
+        }
+    }
+
+    pub async fn start_wasapi_loopback(
+        &self,
+        target_mode: LoopbackTargetMode,
+        target_pid: Option<u32>,
+    ) -> Result<LoopbackMode, String> {
+        let _ = self.audio_bridge.info().await?;
+        self.stop_wasapi_loopback().await;
+
+        let resolved_pid = match target_mode {
+            LoopbackTargetMode::IncludeProcessTree => {
+                let pid = target_pid.unwrap_or(0);
+                if pid == 0 {
+                    return Err("target_pid must be non-zero for IncludeProcessTree mode".into());
+                }
+                pid
+            }
+            LoopbackTargetMode::ExcludeProcessTree => {
+                target_pid.filter(|&p| p > 0).unwrap_or_else(std::process::id)
+            }
+        };
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let bridge = Arc::clone(&self.audio_bridge);
+        type LoopbackInitPayload = (LoopbackMode, Arc<(std::sync::Mutex<()>, Condvar)>);
+        let (init_tx, init_rx) =
+            std::sync::mpsc::channel::<Result<LoopbackInitPayload, String>>();
+
+        let thread_handle = thread::Builder::new()
+            .name("cafofo-loopback-bridge".to_string())
+            .spawn(move || {
+                let mut capture = match ProcessLoopbackCapture::start(ProcessLoopbackConfig {
+                    target_pid: resolved_pid,
+                    target_mode,
+                    allow_standard_fallback: true,
+                }) {
+                    Ok(c) => {
+                        let _ = init_tx.send(Ok((c.mode, Arc::clone(&c.data_ready))));
+                        c
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err.to_string()));
+                        return;
+                    }
+                };
+
+                let mut buf = vec![0i16; LOOPBACK_20MS_STEREO_SAMPLES];
+                let mut seq = 0u32;
+
+                while !stop_clone.load(Ordering::Relaxed) {
+                    while capture.consumer.occupied_len() >= LOOPBACK_20MS_STEREO_SAMPLES
+                        && !stop_clone.load(Ordering::Relaxed)
+                    {
+                        let popped = capture.consumer.pop_slice(&mut buf);
+                        if popped == LOOPBACK_20MS_STEREO_SAMPLES
+                            && bridge.has_loopback_subscriber()
+                        {
+                            seq = seq.wrapping_add(1);
+                            bridge.try_send_loopback(encode_loopback_frame(seq, &buf));
+                        }
+                    }
+
+                    if !stop_clone.load(Ordering::Relaxed)
+                        && capture.consumer.occupied_len() < LOOPBACK_20MS_STEREO_SAMPLES
+                    {
+                        let (lock, cvar) = &*capture.data_ready;
+                        if let Ok(guard) = lock.lock() {
+                            let _ = cvar.wait_timeout(guard, Duration::from_millis(25));
+                        }
+                    }
+                }
+                capture.stop();
+            })
+            .map_err(|e| format!("failed to spawn WASAPI loopback bridge thread: {e}"))?;
+
+        let (mode, data_ready) = init_rx
+            .recv()
+            .map_err(|_| "WASAPI loopback init channel closed".to_string())??;
+
+        let mut guard = self.wasapi_loopback.lock().await;
+        *guard = Some(ActiveWasapiLoopback {
+            mode,
+            stop_flag,
+            data_ready,
+            thread_handle: Some(thread_handle),
+        });
+        tracing::info!(?mode, pid = resolved_pid, "started WASAPI process loopback");
+        Ok(mode)
+    }
+
+    pub async fn stop_wasapi_loopback(&self) {
+        let existing = {
+            let mut guard = self.wasapi_loopback.lock().await;
+            guard.take()
+        };
+        if let Some(loopback) = existing {
+            tracing::debug!(mode = ?loopback.mode, "stopping WASAPI process loopback");
+            loopback.stop();
+        }
+        self.audio_bridge.close_loopback_subscribers();
     }
 
     pub async fn init_game_detector(&self, app: AppHandle, custom_games_file: PathBuf) {
@@ -159,7 +444,7 @@ impl CafofoRuntime {
         let mut task_guard = self.detection_task.lock().await;
         if task_guard.is_none() {
             let detector = Arc::clone(&self.detector);
-            let handle = spawn_detection_loop(detector, Duration::from_secs(5), move |session| {
+            let handle = spawn_detection_loop(detector, Duration::from_secs(8), move |session| {
                 let payload = session_to_presence(session);
                 if let Err(err) = app.emit("game-presence-changed", &payload) {
                     tracing::warn!(%err, "failed to emit game-presence-changed event");
@@ -325,7 +610,6 @@ impl CafofoRuntime {
             return Ok(());
         }
 
-        // Proteção anti-SSRF: só permite URLs HTTPS públicas (bloqueando localhost, IPs privados e esquemas locais)
         let parsed = reqwest::Url::parse(trimmed)
             .map_err(|_| "invalid entry sound URL".to_string())?;
         if parsed.scheme() != "https" {
@@ -339,6 +623,12 @@ impl CafofoRuntime {
             || host.parse::<std::net::IpAddr>().is_ok()
         {
             return Err("entry sound host is not allowed".to_string());
+        }
+        let path = parsed.path();
+        if !path.starts_with("/storage/v1/object/public/entrance-sounds/") || path.contains("..") {
+            return Err(
+                "entry sound must originate from Supabase entrance-sounds storage".to_string(),
+            );
         }
 
         let response = self
@@ -399,498 +689,6 @@ impl CafofoRuntime {
     pub fn list_windows(&self) -> Result<Vec<WindowInfo>, String> {
         enumerate_visible_windows().map_err(|e| e.to_string())
     }
-
-    pub async fn join_voice_room(
-        &self,
-        url: String,
-        token: String,
-        mic_device_id: Option<String>,
-    ) -> Result<(), String> {
-        self.leave_voice_room().await?;
-
-        let mut room_options = RoomOptions::default();
-        room_options.auto_subscribe = true;
-        room_options.dynacast = false;
-        room_options.connect_timeout = Duration::from_secs(15);
-        room_options.join_retries = 3;
-
-        let (room, mut room_events) =
-            connect_room_with_ipv4_fallback(&url, &token, room_options).await?;
-
-        let room = Arc::new(room);
-        let events_task = tokio::spawn(async move {
-            while let Some(event) = room_events.recv().await {
-                match event {
-                    RoomEvent::Disconnected { reason } => {
-                        tracing::info!(?reason, "disconnected from LiveKit room");
-                        break;
-                    }
-                    RoomEvent::TrackSubscribed {
-                        track, publication, ..
-                    } => {
-                        tracing::debug!(sid = %publication.sid(), ?track, "subscribed remote track");
-                    }
-                    _ => {}
-                }
-            }
-        });
-
-        let rnnoise_active = self.rnnoise_enabled.load(Ordering::Relaxed);
-        let mic_source = NativeAudioSource::new(
-            AudioSourceOptions {
-                echo_cancellation: true,
-                noise_suppression: false,
-                auto_gain_control: !rnnoise_active,
-            },
-            TARGET_SAMPLE_RATE_HZ,
-            1,
-            100,
-        );
-
-        let mic_track = LocalAudioTrack::create_audio_track(
-            "microphone",
-            RtcAudioSource::Native(mic_source.clone()),
-        );
-        let mic_pub = room
-            .local_participant()
-            .publish_track(
-                LocalTrack::Audio(mic_track),
-                TrackPublishOptions {
-                    source: TrackSource::Microphone,
-                    dtx: true,
-                    red: true,
-                    audio_encoding: Some(AudioEncoding { max_bitrate: 32_000 }),
-                    ..Default::default()
-                },
-            )
-            .await
-            .map_err(|e| format!("failed to publish microphone track: {e}"))?;
-
-        let mic_pipeline = self.spawn_mic_pipeline(mic_device_id, mic_source)?;
-
-        let mut guard = self.session.lock().await;
-        *guard = Some(VoiceRoomSession {
-            room,
-            events_task,
-            mic_track_sid: mic_pub.sid(),
-            mic_pipeline,
-            screen_share: None,
-        });
-
-        Ok(())
-    }
-
-    pub async fn leave_voice_room(&self) -> Result<(), String> {
-        let existing = {
-            let mut guard = self.session.lock().await;
-            guard.take()
-        };
-
-        let Some(mut session) = existing else {
-            return Ok(());
-        };
-
-        if let Some(share) = session.screen_share.take() {
-            share.stop(&session.room).await;
-        }
-
-        let _ = session
-            .room
-            .local_participant()
-            .unpublish_track(&session.mic_track_sid)
-            .await;
-
-        session.mic_pipeline.stop();
-        session.events_task.abort();
-        let _ = session.room.close().await;
-        Ok(())
-    }
-
-    pub fn set_voice_controls(
-        &self,
-        muted: Option<bool>,
-        deafened: Option<bool>,
-        rnnoise_enabled: Option<bool>,
-    ) {
-        if let Some(m) = muted {
-            self.muted.store(m, Ordering::Relaxed);
-        }
-        if let Some(d) = deafened {
-            self.deafened.store(d, Ordering::Relaxed);
-            if d {
-                self.muted.store(true, Ordering::Relaxed);
-            }
-        }
-        if let Some(r) = rnnoise_enabled {
-            self.rnnoise_enabled.store(r, Ordering::Relaxed);
-        }
-    }
-
-    pub fn set_push_to_talk_key(&self, vk_code: Option<u16>) {
-        self.ptt.set_key(vk_code);
-    }
-
-    pub async fn audio_status(&self) -> AudioStatus {
-        let guard = self.session.lock().await;
-        let (connected, rms_level, vad_probability, sharing_window_hwnd, loopback_mode) =
-            match guard.as_ref() {
-                Some(session) => (
-                    true,
-                    session.mic_pipeline.metrics.rms(),
-                    session.mic_pipeline.metrics.vad(),
-                    session.screen_share.as_ref().map(|s| s.hwnd),
-                    session.screen_share.as_ref().and_then(|s| s.loopback_mode),
-                ),
-                None => (false, 0.0, 0.0, None, None),
-            };
-
-        AudioStatus {
-            connected,
-            muted: self.muted.load(Ordering::Relaxed),
-            deafened: self.deafened.load(Ordering::Relaxed),
-            rnnoise_enabled: self.rnnoise_enabled.load(Ordering::Relaxed),
-            ptt_key: self.ptt.key(),
-            ptt_active: self.ptt.is_pressed(),
-            rms_level,
-            vad_probability,
-            sharing_window_hwnd,
-            loopback_mode,
-        }
-    }
-
-    pub async fn start_window_share(
-        &self,
-        hwnd: isize,
-        pid: u32,
-        target_fps: Option<u32>,
-        share_audio: Option<bool>,
-    ) -> Result<(), String> {
-        let mut guard = self.session.lock().await;
-        let session = guard
-            .as_mut()
-            .ok_or_else(|| "join a LiveKit voice room before starting screen share".to_string())?;
-
-        if let Some(existing_share) = session.screen_share.take() {
-            existing_share.stop(&session.room).await;
-        }
-
-        let fps = target_fps.unwrap_or(60).clamp(15, 60);
-        let capture_audio = share_audio.unwrap_or(true);
-
-        let video_source = NativeVideoSource::new(
-            VideoResolution {
-                width: 1920,
-                height: 1080,
-            },
-            true,
-        );
-
-        let video_track = LocalVideoTrack::create_video_track(
-            "screen-video",
-            RtcVideoSource::Native(video_source.clone()),
-        );
-        let video_pub = session
-            .room
-            .local_participant()
-            .publish_track(
-                LocalTrack::Video(video_track),
-                TrackPublishOptions {
-                    source: TrackSource::Screenshare,
-                    video_codec: VideoCodec::H264,
-                    simulcast: false,
-                    video_encoding: Some(VideoEncoding {
-                        max_bitrate: 3_000_000,
-                        max_framerate: f64::from(fps),
-                    }),
-                    ..Default::default()
-                },
-            )
-            .await
-            .map_err(|e| format!("failed to publish screen video track: {e}"))?;
-
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let (frame_tx, mut frame_rx) = mpsc::channel(2);
-
-        let (video_init_tx, video_init_rx) = std::sync::mpsc::channel::<Result<(), String>>();
-        let video_stop = Arc::clone(&stop_flag);
-        let video_thread = thread::Builder::new()
-            .name("cafofo-wgc-pump".to_string())
-            .spawn(move || {
-                let mut handle = match WgcWindowCapturer::start_window(
-                    hwnd,
-                    CaptureConfig {
-                        target_fps: fps,
-                        capture_cursor: true,
-                        draw_border: false,
-                        capture_audio,
-                    },
-                ) {
-                    Ok(h) => {
-                        let _ = video_init_tx.send(Ok(()));
-                        h
-                    }
-                    Err(err) => {
-                        let _ = video_init_tx.send(Err(err.to_string()));
-                        return;
-                    }
-                };
-
-                while !video_stop.load(Ordering::Relaxed) {
-                    match handle.frames.recv_timeout(Duration::from_millis(25)) {
-                        Ok(frame) => {
-                            let _ = frame_tx.try_send(frame);
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-                handle.stop();
-            })
-            .map_err(|e| format!("failed to spawn WGC pump thread: {e}"))?;
-
-        if let Err(err) = video_init_rx
-            .recv()
-            .map_err(|_| "WGC pump init channel closed".to_string())
-            .and_then(|r| r)
-        {
-            stop_flag.store(true, Ordering::Relaxed);
-            let _ = video_thread.join();
-            let _ = session
-                .room
-                .local_participant()
-                .unpublish_track(&video_pub.sid())
-                .await;
-            return Err(err);
-        }
-
-        let video_pump_task = tokio::spawn(async move {
-            while let Some(frame) = frame_rx.recv().await {
-                let (y, u, v) = bgra_to_i420(&frame.bgra, frame.width, frame.height);
-                let mut i420 = I420Buffer::new(frame.width, frame.height);
-                copy_i420_into_buffer(&mut i420, frame.width, frame.height, &y, &u, &v);
-
-                video_source.capture_frame(&VideoFrame {
-                    rotation: VideoRotation::VideoRotation0,
-                    timestamp_us: (frame.timestamp_ms as i64) * 1000,
-                    frame_metadata: None,
-                    buffer: i420,
-                });
-            }
-        });
-
-        let mut audio_track_sid = None;
-        let mut audio_thread = None;
-        let mut audio_pump_task = None;
-        let mut loopback_mode = None;
-
-        if capture_audio && pid > 0 {
-            let game_audio_source = NativeAudioSource::new(
-                AudioSourceOptions {
-                    echo_cancellation: false,
-                    noise_suppression: false,
-                    auto_gain_control: false,
-                },
-                TARGET_SAMPLE_RATE_HZ,
-                2,
-                200,
-            );
-
-            let audio_track = LocalAudioTrack::create_audio_track(
-                "screen-audio",
-                RtcAudioSource::Native(game_audio_source.clone()),
-            );
-            let audio_pub = session
-                .room
-                .local_participant()
-                .publish_track(
-                    LocalTrack::Audio(audio_track),
-                    TrackPublishOptions {
-                        source: TrackSource::ScreenshareAudio,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .map_err(|e| format!("failed to publish screen audio track: {e}"))?;
-
-            let (audio_init_tx, audio_init_rx) =
-                std::sync::mpsc::channel::<Result<LoopbackMode, String>>();
-            let (pcm_tx, mut pcm_rx) = mpsc::channel::<Vec<i16>>(16);
-            let audio_stop = Arc::clone(&stop_flag);
-
-            let thread_handle = thread::Builder::new()
-                .name("cafofo-loopback-pump".to_string())
-                .spawn(move || {
-                    let mut capture = match ProcessLoopbackCapture::start(ProcessLoopbackConfig {
-                        target_pid: pid,
-                        allow_standard_fallback: true,
-                    }) {
-                        Ok(c) => {
-                            let _ = audio_init_tx.send(Ok(c.mode));
-                            c
-                        }
-                        Err(err) => {
-                            let _ = audio_init_tx.send(Err(err.to_string()));
-                            return;
-                        }
-                    };
-
-                    const STEREO_10MS_SAMPLES: usize = DENOISE_FRAME_SIZE * 2;
-                    let mut buf = vec![0i16; STEREO_10MS_SAMPLES];
-                    while !audio_stop.load(Ordering::Relaxed) {
-                        if capture.consumer.occupied_len() >= STEREO_10MS_SAMPLES {
-                            let popped = capture.consumer.pop_slice(&mut buf);
-                            if popped == STEREO_10MS_SAMPLES {
-                                let _ = pcm_tx.try_send(buf.clone());
-                            }
-                        } else {
-                            thread::sleep(Duration::from_millis(3));
-                        }
-                    }
-                    capture.stop();
-                })
-                .map_err(|e| format!("failed to spawn loopback pump thread: {e}"))?;
-
-            match audio_init_rx.recv() {
-                Ok(Ok(mode)) => {
-                    loopback_mode = Some(mode);
-                    audio_track_sid = Some(audio_pub.sid());
-                    audio_thread = Some(thread_handle);
-                    audio_pump_task = Some(tokio::spawn(async move {
-                        while let Some(pcm) = pcm_rx.recv().await {
-                            let _ = game_audio_source
-                                .capture_frame(&AudioFrame {
-                                    data: pcm.into(),
-                                    sample_rate: TARGET_SAMPLE_RATE_HZ,
-                                    num_channels: 2,
-                                    samples_per_channel: DENOISE_FRAME_SIZE as u32,
-                                })
-                                .await;
-                        }
-                    }));
-                }
-                Ok(Err(err)) => {
-                    tracing::warn!(%err, "failed to start isolated process audio loopback");
-                    let _ = thread_handle.join();
-                    let _ = session
-                        .room
-                        .local_participant()
-                        .unpublish_track(&audio_pub.sid())
-                        .await;
-                }
-                Err(_) => {
-                    let _ = thread_handle.join();
-                }
-            }
-        }
-
-        session.screen_share = Some(ActiveScreenShare {
-            hwnd,
-            loopback_mode,
-            video_track_sid: video_pub.sid(),
-            audio_track_sid,
-            stop_flag,
-            video_thread: Some(video_thread),
-            audio_thread,
-            video_pump_task,
-            audio_pump_task,
-        });
-
-        Ok(())
-    }
-
-    pub async fn stop_window_share(&self) -> Result<(), String> {
-        let mut guard = self.session.lock().await;
-        let Some(session) = guard.as_mut() else {
-            return Ok(());
-        };
-
-        if let Some(share) = session.screen_share.take() {
-            share.stop(&session.room).await;
-        }
-        Ok(())
-    }
-
-    fn spawn_mic_pipeline(
-        &self,
-        mic_device_id: Option<String>,
-        mic_source: NativeAudioSource,
-    ) -> Result<ActiveMicPipeline, String> {
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_clone = Arc::clone(&stop_flag);
-        let muted = Arc::clone(&self.muted);
-        let rnnoise_enabled = Arc::clone(&self.rnnoise_enabled);
-        let ptt = Arc::clone(&self.ptt);
-
-        let (pcm_tx, mut pcm_rx) = mpsc::channel::<Vec<i16>>(16);
-        let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<Arc<AudioMetrics>, String>>();
-
-        let thread_handle = thread::Builder::new()
-            .name("cafofo-mic-pump".to_string())
-            .spawn(move || {
-                let mut capture = match MicrophoneCapture::start(MicrophoneConfig {
-                    device_id: mic_device_id,
-                    noise_suppression: rnnoise_enabled.load(Ordering::Relaxed),
-                }) {
-                    Ok(c) => {
-                        let _ = init_tx.send(Ok(Arc::clone(&c.metrics)));
-                        c
-                    }
-                    Err(err) => {
-                        let _ = init_tx.send(Err(err.to_string()));
-                        return;
-                    }
-                };
-
-                let mut frame_buf = vec![0i16; DENOISE_FRAME_SIZE];
-                let silence = vec![0i16; DENOISE_FRAME_SIZE];
-
-                while !stop_clone.load(Ordering::Relaxed) {
-                    let is_muted = muted.load(Ordering::Relaxed)
-                        || (ptt.is_enabled() && !ptt.is_pressed());
-                    capture.set_muted(is_muted);
-                    capture.set_noise_suppression(rnnoise_enabled.load(Ordering::Relaxed));
-
-                    if capture.consumer.occupied_len() >= DENOISE_FRAME_SIZE {
-                        let popped = capture.consumer.pop_slice(&mut frame_buf);
-                        if popped == DENOISE_FRAME_SIZE {
-                            let payload = if is_muted {
-                                silence.clone()
-                            } else {
-                                frame_buf.clone()
-                            };
-                            let _ = pcm_tx.try_send(payload);
-                        }
-                    } else {
-                        thread::sleep(Duration::from_millis(3));
-                    }
-                }
-            })
-            .map_err(|e| format!("failed to spawn microphone pump thread: {e}"))?;
-
-        let metrics = init_rx
-            .recv()
-            .map_err(|_| "microphone pump init channel closed".to_string())??;
-
-        let pump_task = tokio::spawn(async move {
-            while let Some(pcm) = pcm_rx.recv().await {
-                let _ = mic_source
-                    .capture_frame(&AudioFrame {
-                        data: pcm.into(),
-                        sample_rate: TARGET_SAMPLE_RATE_HZ,
-                        num_channels: 1,
-                        samples_per_channel: DENOISE_FRAME_SIZE as u32,
-                    })
-                    .await;
-            }
-        });
-
-        Ok(ActiveMicPipeline {
-            stop_flag,
-            thread_handle: Some(thread_handle),
-            pump_task,
-            metrics,
-        })
-    }
 }
 
 fn session_to_presence(session: Option<ActiveGameSession>) -> GamePresenceUpdate {
@@ -909,97 +707,5 @@ fn session_to_presence(session: Option<ActiveGameSession>) -> GamePresenceUpdate
             process_name: None,
             started_at_ms: None,
         },
-    }
-}
-
-fn copy_i420_into_buffer(
-    buffer: &mut I420Buffer,
-    width: u32,
-    height: u32,
-    y_src: &[u8],
-    u_src: &[u8],
-    v_src: &[u8],
-) {
-    let w = width as usize;
-    let h = height as usize;
-    let cw = w.div_ceil(2);
-    let ch = h.div_ceil(2);
-
-    let (stride_y, stride_u, stride_v) = buffer.strides();
-    let (y_dst, u_dst, v_dst) = buffer.data_mut();
-
-    for row in 0..h {
-        let src_start = row * w;
-        let dst_start = row * stride_y as usize;
-        y_dst[dst_start..dst_start + w].copy_from_slice(&y_src[src_start..src_start + w]);
-    }
-    for row in 0..ch {
-        let src_start = row * cw;
-        let u_dst_start = row * stride_u as usize;
-        let v_dst_start = row * stride_v as usize;
-        u_dst[u_dst_start..u_dst_start + cw].copy_from_slice(&u_src[src_start..src_start + cw]);
-        v_dst[v_dst_start..v_dst_start + cw].copy_from_slice(&v_src[src_start..src_start + cw]);
-    }
-}
-
-fn ipv4_loopback_fallback_url(url: &str) -> Option<String> {
-    let (scheme, rest) = url.split_once("://")?;
-    let (authority, path_suffix) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
-    };
-
-    let (host, port_suffix) = if let Some(bracketed_end) = authority
-        .strip_prefix('[')
-        .and_then(|s| s.find(']'))
-    {
-        (&authority[..=bracketed_end + 1], &authority[bracketed_end + 2..])
-    } else if let Some((h, _)) = authority.split_once(':') {
-        (h, &authority[h.len()..])
-    } else {
-        (authority, "")
-    };
-
-    let clean = host.trim().trim_matches(['[', ']']);
-    let is_local_or_private = clean.eq_ignore_ascii_case("localhost")
-        || clean == "::1"
-        || clean
-            .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|ip| ip.is_private() || ip.is_link_local());
-
-    if !is_local_or_private || clean == "127.0.0.1" {
-        return None;
-    }
-
-    let effective_port = if port_suffix.is_empty() { ":7880" } else { port_suffix };
-    Some(format!("{scheme}://127.0.0.1{effective_port}{path_suffix}"))
-}
-
-async fn connect_room_with_ipv4_fallback(
-    url: &str,
-    token: &str,
-    options: RoomOptions,
-) -> Result<(Room, tokio::sync::mpsc::UnboundedReceiver<RoomEvent>), String> {
-    match Room::connect(url, token, options.clone()).await {
-        Ok(connected) => Ok(connected),
-        Err(first_err) => {
-            if let Some(fallback_url) = ipv4_loopback_fallback_url(url) {
-                tracing::warn!(
-                    original_url = %url,
-                    fallback_url = %fallback_url,
-                    error = %first_err,
-                    "LiveKit signal connect failed; retrying automatically via IPv4 127.0.0.1"
-                );
-                Room::connect(&fallback_url, token, options)
-                    .await
-                    .map_err(|retry_err| {
-                        format!(
-                            "failed to connect to LiveKit room ({first_err}); retry via {fallback_url} failed ({retry_err})"
-                        )
-                    })
-            } else {
-                Err(format!("failed to connect to LiveKit room: {first_err}"))
-            }
-        }
     }
 }

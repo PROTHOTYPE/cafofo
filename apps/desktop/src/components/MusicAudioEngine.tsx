@@ -1,5 +1,16 @@
 import { useEffect, useRef } from "react";
-import { useMusicStore, useVoiceStore } from "@cafofo/core-logic";
+import { useAuthStore, useMusicStore, useVoiceStore } from "@cafofo/core-logic";
+import {
+  getCurrentAudioOutputSinkId,
+  getSharedAudioContext,
+  releaseSharedAudioContext,
+  retainSharedAudioContext,
+  subscribeAudioOutputSink,
+} from "../lib/sharedAudioContext";
+
+type SinkAwareAudioElement = HTMLAudioElement & {
+  setSinkId?: (sinkId: string) => Promise<void>;
+};
 
 export const UNLOCK_MUSIC_AUDIO_EVENT = "cafofo:unlock-music-audio";
 
@@ -18,35 +29,51 @@ export function MusicAudioEngine() {
   const skipTrack = useMusicStore((s) => s.skipTrack);
   const deafened = useVoiceStore((s) => s.deafened);
 
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const audioCtxRef = useRef<AudioContext | null>(null);
+  const audioRef = useRef<SinkAwareAudioElement | null>(null);
+  const sourceNodeRef = useRef<MediaElementAudioSourceNode | null>(null);
   const gainNodeRef = useRef<GainNode | null>(null);
+  const retainedCtxRef = useRef(false);
   const loadedTrackKeyRef = useRef<string | null>(null);
   const pendingSeekAppliedRef = useRef(false);
   const retryCountRef = useRef(0);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const endedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const ensureAudioElement = (): HTMLAudioElement => {
+  const ensureAudioElement = (): SinkAwareAudioElement => {
     if (!audioRef.current) {
-      const el = new Audio();
+      const el = new Audio() as SinkAwareAudioElement;
       el.crossOrigin = "anonymous";
       el.preload = "auto";
+      const sinkId = getCurrentAudioOutputSinkId();
+      if (sinkId && typeof el.setSinkId === "function") {
+        void el.setSinkId(sinkId).catch(() => {});
+      }
       audioRef.current = el;
     }
     return audioRef.current;
   };
 
-  // Só ativa GainNode (Web Audio) quando o usuário explicitamente pede ganho > 100%,
+  useEffect(() => {
+    return subscribeAudioOutputSink((sinkId) => {
+      const el = audioRef.current;
+      if (el && typeof el.setSinkId === "function") {
+        void el.setSinkId(sinkId).catch(() => {});
+      }
+    });
+  }, []);
+
+  // Só ativa GainNode (Web Audio compartilhado) quando o usuário pede ganho > 100%,
   // evitando que um AudioContext suspenso silencie o <audio> nativo em 0%-100%.
   const maybeAttachBoostGraph = (el: HTMLAudioElement, targetGain: number) => {
-    if (gainNodeRef.current && audioCtxRef.current) {
-      if (audioCtxRef.current.state === "suspended") {
-        void audioCtxRef.current.resume().catch(() => {});
+    const sharedCtx = getSharedAudioContext();
+    if (gainNodeRef.current && sharedCtx) {
+      if (sharedCtx.state === "suspended") {
+        void sharedCtx.resume().catch(() => {});
       }
       try {
         gainNodeRef.current.gain.setTargetAtTime(
           targetGain,
-          audioCtxRef.current.currentTime,
+          sharedCtx.currentTime,
           0.02,
         );
       } catch {
@@ -57,31 +84,29 @@ export function MusicAudioEngine() {
       return true;
     }
 
-    if (targetGain > 1.01 && typeof window !== "undefined") {
-      const Ctx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext })
-          .webkitAudioContext;
-      if (Ctx) {
-        try {
-          const ctx = new Ctx();
-          // Apenas acopla se o AudioContext já pôde rodar (gesto do usuário ativo)
-          if (ctx.state === "running") {
-            const source = ctx.createMediaElementSource(el);
-            const gain = ctx.createGain();
-            gain.gain.value = targetGain;
-            source.connect(gain);
-            gain.connect(ctx.destination);
-            audioCtxRef.current = ctx;
-            gainNodeRef.current = gain;
-            el.volume = 1;
-            el.muted = deafened;
-            return true;
-          }
-          void ctx.close().catch(() => {});
-        } catch {
-          // Mantém volume nativo 0-100%
+    if (targetGain > 1.01 && sharedCtx) {
+      try {
+        if (!retainedCtxRef.current) {
+          retainSharedAudioContext();
+          retainedCtxRef.current = true;
         }
+        if (sharedCtx.state === "suspended") {
+          void sharedCtx.resume().catch(() => {});
+        }
+        if (sharedCtx.state === "running") {
+          const source = sharedCtx.createMediaElementSource(el);
+          const gain = sharedCtx.createGain();
+          gain.gain.value = targetGain;
+          source.connect(gain);
+          gain.connect(sharedCtx.destination);
+          sourceNodeRef.current = source;
+          gainNodeRef.current = gain;
+          el.volume = 1;
+          el.muted = deafened;
+          return true;
+        }
+      } catch {
+        // Mantém volume nativo 0-100%
       }
     }
 
@@ -101,8 +126,9 @@ export function MusicAudioEngine() {
   // Desbloqueio síncrono de áudio ao clicar/teclar ou ao apertar "Ativar Som"
   useEffect(() => {
     const tryPlayNow = () => {
-      if (audioCtxRef.current && audioCtxRef.current.state === "suspended") {
-        void audioCtxRef.current.resume().catch(() => {});
+      const sharedCtx = getSharedAudioContext();
+      if (sharedCtx && sharedCtx.state === "suspended") {
+        void sharedCtx.resume().catch(() => {});
       }
       const el = audioRef.current;
       const state = useMusicStore.getState();
@@ -157,6 +183,10 @@ export function MusicAudioEngine() {
     if (retryTimerRef.current) {
       clearTimeout(retryTimerRef.current);
       retryTimerRef.current = null;
+    }
+    if (endedTimerRef.current) {
+      clearTimeout(endedTimerRef.current);
+      endedTimerRef.current = null;
     }
 
     if (!boundRoomId || !current) {
@@ -267,9 +297,18 @@ export function MusicAudioEngine() {
             error: null,
           });
           retryTimerRef.current = setTimeout(() => {
-            el.src = `${streamUrl}?r=${retryCountRef.current}`;
+            const check = useMusicStore.getState();
+            if (
+              check.boundRoomId !== boundRoomId ||
+              check.current?.track_uid !== current.track_uid
+            ) {
+              return;
+            }
+            const freshStreamUrl = getStreamUrl(current.video_id);
+            const sep = freshStreamUrl.includes("?") ? "&" : "?";
+            el.src = `${freshStreamUrl}${sep}r=${retryCountRef.current}`;
             el.load();
-            if (useMusicStore.getState().isPlaying) {
+            if (check.isPlaying) {
               void el.play().catch(() => {});
             }
           }, 2500);
@@ -289,17 +328,36 @@ export function MusicAudioEngine() {
           latest.current?.track_uid === current.track_uid &&
           latest.isPlaying
         ) {
-          const jitter = 250 + Math.floor(Math.random() * 550);
-          setTimeout(() => {
+          const selfId = useAuthStore.getState().user?.id ?? null;
+          const activePeerIds = Object.values(useVoiceStore.getState().peers)
+            .filter((p) => !p.reconnecting)
+            .map((p) => p.user_id)
+            .sort();
+          const leaderId =
+            current.requested_by_id &&
+            activePeerIds.includes(current.requested_by_id)
+              ? current.requested_by_id
+              : (activePeerIds[0] ?? selfId);
+          const isLeader = Boolean(selfId && leaderId === selfId);
+          // Líder determinístico avança em 150ms; demais peers aguardam 3-4s como fallback
+          const delayMs = isLeader
+            ? 150
+            : 3000 + Math.floor(Math.random() * 1000);
+
+          if (endedTimerRef.current) {
+            clearTimeout(endedTimerRef.current);
+          }
+          endedTimerRef.current = setTimeout(() => {
+            endedTimerRef.current = null;
             const check = useMusicStore.getState();
             if (
               check.boundRoomId === boundRoomId &&
               check.current?.track_uid === current.track_uid &&
               check.isPlaying
             ) {
-              void skipTrack();
+              void skipTrack(current.track_uid);
             }
-          }, jitter);
+          }, delayMs);
         }
       };
 
@@ -333,8 +391,9 @@ export function MusicAudioEngine() {
       return;
     }
 
-    if (audioCtxRef.current && audioCtxRef.current.state === "suspended") {
-      void audioCtxRef.current.resume().catch(() => {});
+    const sharedCtx = getSharedAudioContext();
+    if (sharedCtx && sharedCtx.state === "suspended") {
+      void sharedCtx.resume().catch(() => {});
     }
 
     const est = getEstimatedPositionSec();
@@ -393,14 +452,34 @@ export function MusicAudioEngine() {
         clearTimeout(retryTimerRef.current);
         retryTimerRef.current = null;
       }
+      if (endedTimerRef.current) {
+        clearTimeout(endedTimerRef.current);
+        endedTimerRef.current = null;
+      }
       if (audioRef.current) {
         audioRef.current.pause();
         audioRef.current.removeAttribute("src");
         audioRef.current.load();
       }
-      if (audioCtxRef.current) {
-        void audioCtxRef.current.close().catch(() => {});
-        audioCtxRef.current = null;
+      if (sourceNodeRef.current) {
+        try {
+          sourceNodeRef.current.disconnect();
+        } catch {
+          // ignore
+        }
+        sourceNodeRef.current = null;
+      }
+      if (gainNodeRef.current) {
+        try {
+          gainNodeRef.current.disconnect();
+        } catch {
+          // ignore
+        }
+        gainNodeRef.current = null;
+      }
+      if (retainedCtxRef.current) {
+        retainedCtxRef.current = false;
+        releaseSharedAudioContext();
       }
     };
   }, []);

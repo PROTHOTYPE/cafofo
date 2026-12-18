@@ -1,7 +1,13 @@
 import type { GamePresenceUpdate, VoiceTransportAdapter } from "@cafofo/core-logic";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { createBrowserLiveKitTransport } from "./livekitBrowser";
+
+export interface AudioBridgeInfo {
+  port: number;
+  token: string;
+  cafofo_pid: number;
+}
 
 export interface AudioDeviceInfo {
   id: string;
@@ -20,19 +26,15 @@ export interface WindowInfo {
   icon_png_base64: string | null;
 }
 
-export type LoopbackMode = "ProcessTreeIsolated" | "StandardSystemFallback";
+export type LoopbackTargetMode = "IncludeProcessTree" | "ExcludeProcessTree";
 
-export interface AudioStatus {
-  connected: boolean;
-  muted: boolean;
-  deafened: boolean;
-  rnnoise_enabled: boolean;
-  ptt_key: number | null;
-  ptt_active: boolean;
-  rms_level: number;
-  vad_probability: number;
-  sharing_window_hwnd: number | null;
-  loopback_mode: LoopbackMode | null;
+export type LoopbackMode =
+  | "ProcessTreeIsolated"
+  | "ProcessTreeExcluded"
+  | "StandardSystemFallback";
+
+export interface PttStateEvent {
+  active: boolean;
 }
 
 export interface KnownGameEntry {
@@ -59,9 +61,18 @@ export interface DetectedProcess {
 
 export function isTauriRuntime(): boolean {
   return (
-    typeof window !== "undefined" &&
-    "__TAURI_INTERNALS__" in window
+    isTauri() ||
+    (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window)
   );
+}
+
+export function getAudioBridgeInfo(): Promise<AudioBridgeInfo> {
+  return invoke<AudioBridgeInfo>("get_audio_bridge_info");
+}
+
+export function trimDesktopMemory(): Promise<void> {
+  if (!isTauriRuntime()) return Promise.resolve();
+  return invoke<void>("trim_memory").catch(() => {});
 }
 
 export function listAudioInputDevices(): Promise<AudioDeviceInfo[]> {
@@ -72,58 +83,72 @@ export function listCaptureWindows(): Promise<WindowInfo[]> {
   return invoke<WindowInfo[]>("list_capture_windows");
 }
 
-export function joinVoiceRoom(params: {
-  url: string;
-  token: string;
-  micDeviceId?: string | null;
+export function startNativeMic(params: {
+  deviceId?: string | null;
+  rnnoiseEnabled: boolean;
+  vadGateThreshold?: number;
+  inputGain?: number;
 }): Promise<void> {
-  return invoke<void>("join_voice_room", {
-    url: params.url,
-    token: params.token,
-    micDeviceId: params.micDeviceId ?? null,
+  return invoke<void>("start_native_mic", {
+    deviceId: params.deviceId ?? null,
+    rnnoiseEnabled: params.rnnoiseEnabled,
+    vadGateThreshold: params.vadGateThreshold ?? null,
+    inputGain: params.inputGain ?? null,
   });
 }
 
-export function leaveVoiceRoom(): Promise<void> {
-  return invoke<void>("leave_voice_room");
+export function stopNativeMic(): Promise<void> {
+  return invoke<void>("stop_native_mic");
 }
 
-export function setVoiceControls(params: {
+export function updateNativeMicControls(params: {
   muted?: boolean;
   deafened?: boolean;
   rnnoiseEnabled?: boolean;
+  vadGateThreshold?: number;
+  inputGain?: number;
+  micTestMode?: boolean;
 }): Promise<void> {
-  return invoke<void>("set_voice_controls", {
+  return invoke<void>("update_native_mic_controls", {
     muted: params.muted ?? null,
     deafened: params.deafened ?? null,
     rnnoiseEnabled: params.rnnoiseEnabled ?? null,
+    vadGateThreshold: params.vadGateThreshold ?? null,
+    inputGain: params.inputGain ?? null,
+    micTestMode: params.micTestMode ?? null,
   });
 }
 
-export function setPushToTalkKey(vkCode: number | null): Promise<void> {
-  return invoke<void>("set_push_to_talk_key", { vkCode });
+export function startWasapiLoopback(params: {
+  targetMode: LoopbackTargetMode;
+  targetPid?: number | null;
+}): Promise<LoopbackMode> {
+  return invoke<LoopbackMode>("start_wasapi_loopback", {
+    targetMode: params.targetMode,
+    targetPid: params.targetPid ?? null,
+  });
 }
 
-export function getAudioStatus(): Promise<AudioStatus> {
-  return invoke<AudioStatus>("get_audio_status");
+export function stopWasapiLoopback(): Promise<void> {
+  return invoke<void>("stop_wasapi_loopback");
 }
 
-export function startWindowShare(params: {
-  hwnd: number;
-  pid: number;
-  targetFps?: number;
-  shareAudio?: boolean;
+export function setPushToTalkConfig(params: {
+  vkCode: number | null;
+  inVoiceCall: boolean;
 }): Promise<void> {
-  return invoke<void>("start_window_share", {
-    hwnd: params.hwnd,
-    pid: params.pid,
-    targetFps: params.targetFps ?? null,
-    shareAudio: params.shareAudio ?? null,
+  return invoke<void>("set_push_to_talk_config", {
+    vkCode: params.vkCode,
+    inVoiceCall: params.inVoiceCall,
   });
 }
 
-export function stopWindowShare(): Promise<void> {
-  return invoke<void>("stop_window_share");
+export function listenPttStateChanged(
+  handler: (payload: PttStateEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<PttStateEvent>("ptt-state-changed", (event) => {
+    handler(event.payload);
+  });
 }
 
 export function setGameCatalog(entries: KnownGameEntry[]): Promise<void> {
@@ -181,10 +206,11 @@ export function createTauriVoiceTransport(): VoiceTransportAdapter {
     return webRtcTransport;
   }
 
-  // No Desktop Windows (WebView2), usa o motor LiveKit WebRTC completo para
-  // garantir reprodução de áudio remoto, controle de volume individual (0-200%),
-  // visualização de transmissões 16:9 e RNNoise WASM, mantendo recursos nativos
-  // como som de entrada, Game Detector, bandeja do sistema e auto-update.
+  // Opção B (Desktop Windows Híbrido Cirúrgico):
+  // - LiveKit WebRTC unificado no WebView2 (GPU H.264 NVENC/AMF/QSV + GainNode 0-200%)
+  // - Microfone neural nativo em Rust (nnnoiseless + VAD Noise Gate) via LocalAudioBridge -> Worker -> AudioWorklet
+  // - Áudio isolado WASAPI (Include Game PID / Exclude Cafofo PID) via LocalAudioBridge -> Worker -> AudioWorklet
+  // - Push-to-Talk global com Condvar (0% CPU ocioso) + Game Detector O(1) + som de entrada nativo
   return {
     ...webRtcTransport,
     playEntrySound,

@@ -76,7 +76,7 @@ export function WindowTitlebar({ inVoiceCall = false }: WindowTitlebarProps) {
         </span>
         {inVoiceCall && (
           <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/25 font-mono text-[9px] text-emerald-400">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
             EM CALL
           </span>
         )}

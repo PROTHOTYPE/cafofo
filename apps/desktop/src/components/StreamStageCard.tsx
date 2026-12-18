@@ -1,8 +1,15 @@
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { memo, useEffect, useRef, useState, type CSSProperties } from "react";
 import * as Slider from "@radix-ui/react-slider";
-import type { PeerState, ProfileRow } from "@cafofo/core-logic";
+import {
+  sanitizeBannerGradient,
+  sanitizeTrustedMediaUrl,
+  type PeerState,
+  type ProfileRow,
+} from "@cafofo/core-logic";
 import type { LocalVideoTrack, RemoteVideoTrack } from "livekit-client";
 import {
+  Eye,
+  EyeOff,
   HeadphoneOff,
   Maximize2,
   MicOff,
@@ -28,12 +35,13 @@ export interface StreamStageCardProps {
   userVolume: number;
   streamVolume: number;
   remoteVideoTrack?: RemoteVideoTrack | LocalVideoTrack | null;
+  selfPreviewAutoPaused?: boolean;
   onTogglePin: () => void;
   onUserVolumeChange: (val: number) => void;
   onStreamVolumeChange: (val: number) => void;
 }
 
-export function StreamStageCard({
+export const StreamStageCard = memo(function StreamStageCard({
   peer,
   profile,
   roleBadge,
@@ -43,6 +51,7 @@ export function StreamStageCard({
   userVolume,
   streamVolume,
   remoteVideoTrack,
+  selfPreviewAutoPaused = false,
   onTogglePin,
   onUserVolumeChange,
   onStreamVolumeChange,
@@ -52,22 +61,37 @@ export function StreamStageCard({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const lastTapRef = useRef<number>(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  // null = follow automatic focus/game/low-spec policy; boolean = explicit user override
+  const [manualSelfPreview, setManualSelfPreview] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    if (!remoteVideoTrack) {
+      setManualSelfPreview(null);
+    }
+  }, [remoteVideoTrack]);
+
+  const selfPreviewPaused = Boolean(
+    isSelf &&
+      remoteVideoTrack &&
+      (manualSelfPreview !== null ? !manualSelfPreview : selfPreviewAutoPaused),
+  );
+  const activeVideoTrack = selfPreviewPaused ? null : remoteVideoTrack;
 
   useEffect(() => {
     const el = videoRef.current;
-    if (!el || !remoteVideoTrack) return;
+    if (!el || !activeVideoTrack) return;
     el.playsInline = true;
-    remoteVideoTrack.attach(el);
+    activeVideoTrack.attach(el);
     if (
-      "setPlayoutDelay" in remoteVideoTrack &&
-      typeof remoteVideoTrack.setPlayoutDelay === "function"
+      "setPlayoutDelay" in activeVideoTrack &&
+      typeof activeVideoTrack.setPlayoutDelay === "function"
     ) {
-      remoteVideoTrack.setPlayoutDelay(0);
+      activeVideoTrack.setPlayoutDelay(0);
     }
     return () => {
-      remoteVideoTrack.detach(el);
+      activeVideoTrack.detach(el);
     };
-  }, [remoteVideoTrack]);
+  }, [activeVideoTrack]);
 
   useEffect(() => {
     const handleFsChange = () => {
@@ -172,10 +196,14 @@ export function StreamStageCard({
     profile?.custom_status_text?.trim() || profile?.custom_status?.trim() || null;
   const themeOverlayClass = getCardThemeOverlayClass(profile?.card_theme);
 
-  const bannerBackgroundImage = profile?.banner_url
-    ? `url(${profile.banner_url})`
-    : profile?.banner_gradient
-      ? profile.banner_gradient
+  const safeBannerUrl = sanitizeTrustedMediaUrl(profile?.banner_url, [
+    "banners",
+  ]);
+  const safeBannerGradient = sanitizeBannerGradient(profile?.banner_gradient);
+  const bannerBackgroundImage = safeBannerUrl
+    ? `url("${safeBannerUrl}")`
+    : safeBannerGradient
+      ? safeBannerGradient
       : `radial-gradient(circle at 25% 20%, ${accentColor}55 0%, transparent 65%), linear-gradient(135deg, ${bannerColor} 0%, #09090B 100%)`;
 
   return (
@@ -204,7 +232,7 @@ export function StreamStageCard({
     >
       {/* Container Flex Embutido do Palco (sem coordenadas x, y absolutas fora da tela) */}
       <div className="absolute inset-0 overflow-hidden flex flex-col items-center justify-center">
-        {remoteVideoTrack ? (
+        {activeVideoTrack ? (
           <div className="relative w-full h-full flex flex-col items-center justify-center bg-black">
             <video
               ref={videoRef}
@@ -218,6 +246,29 @@ export function StreamStageCard({
                 RETORNO LOCAL
               </span>
             )}
+          </div>
+        ) : selfPreviewPaused ? (
+          <div className="relative w-full h-full bg-[#0D0D12] architectural-grid-overlay flex flex-col items-center justify-center p-4 text-center">
+            <div className="w-11 h-11 rounded-2xl bg-[#16161C] border border-[#EF4444]/40 flex items-center justify-center mb-2">
+              <EyeOff className="w-5 h-5 text-[#EF4444]" strokeWidth={1.5} />
+            </div>
+            <p className="text-xs font-medium text-[#FAFAFA] max-w-[85%] truncate">
+              Transmitindo ao vivo — Prévia local pausada
+            </p>
+            <p className="mt-1 font-mono text-[10px] text-[#A1A1AA]">
+              Seus amigos continuam vendo normalmente • Economizando CPU/GPU
+            </p>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setManualSelfPreview(true);
+              }}
+              className="relative z-20 mt-3 px-3 py-1.5 rounded-lg bg-[#16161C] hover:bg-[#1E1E26] hairline-box text-[11px] font-medium text-[#FAFAFA] flex items-center gap-1.5 transition-colors"
+            >
+              <Eye className="w-3.5 h-3.5 text-[#EF4444]" strokeWidth={1.6} />
+              <span>Mostrar prévia</span>
+            </button>
           </div>
         ) : screen ? (
           <div className="relative w-full h-full ruby-refraction-canvas architectural-grid-overlay flex flex-col items-center justify-center p-4">
@@ -325,7 +376,7 @@ export function StreamStageCard({
               title="Transmitindo tela ao vivo"
             >
               <MonitorUp className="w-3 h-3 text-[#FCA5A5] shrink-0" strokeWidth={1.75} />
-              <span className="w-1.5 h-1.5 rounded-full bg-[#EF4444] animate-ping" />
+              <span className="w-1.5 h-1.5 rounded-full bg-[#EF4444]" />
               <span>{scrambledLive}</span>
             </span>
           )}
@@ -350,13 +401,13 @@ export function StreamStageCard({
         </div>
       </div>
 
-      {/* Rodapé Flutuante em Vidro Cirúrgico (Scoped Glass Embutido) */}
+      {/* Rodapé Flutuante Translúcido (sem backdrop-filter sobre vídeo 60 FPS para economizar GPU) */}
       <div
         className="relative z-10 p-2 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity duration-150"
         onDoubleClick={(e) => e.stopPropagation()}
         onTouchEnd={(e) => e.stopPropagation()}
       >
-        <div className="scoped-glass rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2 sm:gap-3">
+        <div className="bg-[#101014]/92 border border-white/10 shadow-[0_8px_24px_rgba(0,0,0,0.65)] rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2 sm:gap-3">
           <div className="flex items-center gap-3">
             <button
               type="button"
@@ -395,6 +446,31 @@ export function StreamStageCard({
                 </>
               )}
             </button>
+
+            {isSelf && remoteVideoTrack && (
+              <button
+                type="button"
+                onClick={() => setManualSelfPreview(selfPreviewPaused)}
+                className="min-h-[32px] flex items-center gap-1.5 text-[11px] font-medium text-[#FAFAFA] hover:text-[#EF4444] transition-colors"
+                title={
+                  selfPreviewPaused
+                    ? "Mostrar prévia local da sua tela"
+                    : "Ocultar prévia local para economizar CPU/GPU"
+                }
+              >
+                {selfPreviewPaused ? (
+                  <>
+                    <Eye className="w-3.5 h-3.5" strokeWidth={1.5} />
+                    <span>Ver prévia</span>
+                  </>
+                ) : (
+                  <>
+                    <EyeOff className="w-3.5 h-3.5" strokeWidth={1.5} />
+                    <span>Ocultar prévia</span>
+                  </>
+                )}
+              </button>
+            )}
           </div>
 
           {!isSelf && (
@@ -460,4 +536,4 @@ export function StreamStageCard({
       </div>
     </div>
   );
-}
+});

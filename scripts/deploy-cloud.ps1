@@ -218,12 +218,9 @@ if (-not $PagesOnly) {
     }
   }
 
-  # 4. Injetar secrets no Fly.io
+  # 4. Injetar secrets no Fly.io via stdin (nunca expoe segredos na linha de comando/lista de processos)
   Write-Step "Configurando secrets de producao no app '$FlyAppName'..."
-  $secretArgs = @(
-    "secrets", "set",
-    "--app", $FlyAppName,
-    "--stage",
+  $secretsPayload = @(
     "SUPABASE_URL=$($prodEnv['SUPABASE_URL'])",
     "SUPABASE_PUBLISHABLE_KEY=$($prodEnv['SUPABASE_PUBLISHABLE_KEY'])",
     "SUPABASE_SECRET_KEY=$secretKey",
@@ -234,8 +231,8 @@ if (-not $PagesOnly) {
     "CAFOFO_HOST=0.0.0.0",
     "CAFOFO_PORT=3001",
     "CAFOFO_GRACE_PERIOD_MS=15000"
-  )
-  & $FlyExe @secretArgs
+  ) -join "`n"
+  $secretsPayload | & $FlyExe secrets import --app $FlyAppName --stage
   if ($LASTEXITCODE -ne 0) {
     throw "Falha ao definir secrets no Fly.io."
   }

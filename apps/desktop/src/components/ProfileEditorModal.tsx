@@ -8,6 +8,7 @@ import {
   isEnabled as isAutostartEnabled,
 } from "@tauri-apps/plugin-autostart";
 import {
+  sanitizeTrustedMediaUrl,
   usePresenceStore,
   useProfileEditor,
   type AvatarFrameStyle,
@@ -261,10 +262,13 @@ export function ProfileEditorModal({
       stopPreviewSound();
       return;
     }
-    if (!profile?.entry_sound_url) return;
+    const safeSoundUrl = sanitizeTrustedMediaUrl(profile?.entry_sound_url, [
+      "entrance-sounds",
+    ]);
+    if (!safeSoundUrl) return;
 
     try {
-      const audio = new Audio(profile.entry_sound_url);
+      const audio = new Audio(safeSoundUrl);
       audio.volume = Math.max(0, Math.min(1, draft.entry_sound_volume));
       audio.onended = () => {
         audioRef.current = null;
@@ -277,7 +281,7 @@ export function ProfileEditorModal({
       audioRef.current = null;
       setIsPlayingSound(false);
       if (isTauriRuntime()) {
-        await playEntrySound(profile.entry_sound_url, draft.entry_sound_volume);
+        await playEntrySound(safeSoundUrl, draft.entry_sound_volume);
       }
     }
   };

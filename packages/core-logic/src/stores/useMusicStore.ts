@@ -253,26 +253,90 @@ function advanceExpiredTracks(snap: MusicRoomSnapshot): {
   };
 }
 
-async function persistRoomSnapshot(snapshot: MusicRoomSnapshot): Promise<void> {
+async function persistRoomSnapshot(
+  snapshot: MusicRoomSnapshot,
+  expectedPrevVersion?: number,
+): Promise<MusicRoomSnapshot | null> {
   const supabase = getSupabaseClientOrThrow();
   const userId = useAuthStore.getState().user?.id ?? null;
+  const rowPayload = {
+    current_track: snapshot.current as unknown as Json | null,
+    queue: snapshot.queue as unknown as Json,
+    is_playing: snapshot.is_playing,
+    started_at_ms: Math.round(snapshot.started_at_ms),
+    paused_offset_sec: snapshot.paused_offset_sec,
+    version: snapshot.version,
+    updated_by: userId,
+    updated_at: new Date().toISOString(),
+  };
+
+  if (expectedPrevVersion !== undefined && expectedPrevVersion > 0) {
+    const { data: updated, error: updateError } = await supabase
+      .from("room_music_state")
+      .update(rowPayload)
+      .eq("room_id", snapshot.room_id)
+      .eq("version", expectedPrevVersion)
+      .select("room_id")
+      .maybeSingle();
+
+    if (updateError) {
+      throw new Error(
+        updateError.message || "Falha ao salvar estado da fila de música.",
+      );
+    }
+    if (updated) {
+      return null;
+    }
+
+    const { data: existing, error: fetchError } = await supabase
+      .from("room_music_state")
+      .select(
+        "room_id, current_track, queue, is_playing, started_at_ms, paused_offset_sec, version",
+      )
+      .eq("room_id", snapshot.room_id)
+      .maybeSingle();
+
+    if (fetchError) {
+      throw new Error(
+        fetchError.message || "Falha ao sincronizar estado da fila de música.",
+      );
+    }
+    if (existing) {
+      return rowToSnapshot(existing as RoomMusicRow);
+    }
+  }
+
   const { error } = await supabase.from("room_music_state").upsert(
     {
       room_id: snapshot.room_id,
-      current_track: snapshot.current as unknown as Json | null,
-      queue: snapshot.queue as unknown as Json,
-      is_playing: snapshot.is_playing,
-      started_at_ms: Math.round(snapshot.started_at_ms),
-      paused_offset_sec: snapshot.paused_offset_sec,
-      version: snapshot.version,
-      updated_by: userId,
-      updated_at: new Date().toISOString(),
+      ...rowPayload,
     },
     { onConflict: "room_id" },
   );
   if (error) {
     throw new Error(error.message || "Falha ao salvar estado da fila de música.");
   }
+  return null;
+}
+
+function buildSnapshotFromState(
+  state: Pick<
+    MusicState,
+    "current" | "queue" | "isPlaying" | "startedAtMs" | "pausedOffsetSec" | "version"
+  >,
+  roomId: string,
+  now = Date.now(),
+): MusicRoomSnapshot {
+  return {
+    room_id: roomId,
+    current: state.current,
+    queue: [...state.queue],
+    is_playing: state.isPlaying,
+    started_at_ms: state.startedAtMs,
+    paused_offset_sec: state.pausedOffsetSec,
+    server_now_ms: now,
+    version: state.version,
+  };
 }
 
 interface MusicState {
@@ -302,7 +366,7 @@ interface MusicState {
   clearSearch: () => void;
   enqueueTrack: (track: MusicSearchResult) => Promise<void>;
   togglePlayPause: () => Promise<void>;
-  skipTrack: () => Promise<void>;
+  skipTrack: (expectedTrackUid?: string) => Promise<void>;
   seekTo: (targetSec: number) => Promise<void>;
   removeFromQueue: (trackUid: string) => Promise<void>;
   clearQueue: () => Promise<void>;
@@ -535,21 +599,11 @@ export const useMusicStore = create<MusicState>((set, get) => ({
       requested_by_name: requesterName.slice(0, 48),
     };
 
-    const now = Date.now();
-    const currentSnapshot: MusicRoomSnapshot = {
-      room_id: roomId,
-      current: state.current,
-      queue: [...state.queue],
-      is_playing: state.isPlaying,
-      started_at_ms: state.startedAtMs,
-      paused_offset_sec: state.pausedOffsetSec,
-      server_now_ms: now,
-      version: state.version,
-    };
-
-    const advanced = advanceExpiredTracks(currentSnapshot).snapshot;
-    const startsImmediately = !advanced.current;
-    if (!startsImmediately && advanced.queue.length >= MAX_QUEUE_LEN) {
+    const initialAdvanced = advanceExpiredTracks(
+      buildSnapshotFromState(state, roomId),
+    ).snapshot;
+    const likelyStartsImmediately = !initialAdvanced.current;
+    if (!likelyStartsImmediately && initialAdvanced.queue.length >= MAX_QUEUE_LEN) {
       throw new Error(`Fila cheia (máximo de ${MAX_QUEUE_LEN} músicas).`);
     }
 
@@ -557,34 +611,85 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     try {
       // Aguarda o áudio ficar pronto em cache no servidor ANTES de iniciar o
       // relógio (started_at_ms), garantindo que todos comecem exatamente do 0:00.
-      if (startsImmediately) {
+      if (likelyStartsImmediately) {
         await prepareVideoAudio(nextTrack.video_id);
       } else {
         prewarmVideoAudio(nextTrack.video_id);
       }
 
-      const readyNow = Date.now();
+      // Relê o estado mais recente após o download para nunca sobrescrever
+      // adições/remoções/pulos feitos por outros colegas enquanto preparava.
       const latest = get();
-      const nextSnapshot: MusicRoomSnapshot = startsImmediately
-        ? {
-            ...advanced,
-            current: nextTrack,
-            is_playing: true,
-            started_at_ms: readyNow,
-            paused_offset_sec: 0,
-            server_now_ms: readyNow,
-            version: Math.max(latest.version, advanced.version) + 1,
-          }
-        : {
-            ...advanced,
-            queue: [...advanced.queue, nextTrack],
-            server_now_ms: readyNow,
-            version: Math.max(latest.version, advanced.version) + 1,
-          };
+      if (latest.boundRoomId !== roomId) {
+        return;
+      }
 
-      get().applySnapshot(nextSnapshot, { forceSeek: startsImmediately });
-      broadcastMusicSnapshot(nextSnapshot);
-      await persistRoomSnapshot(nextSnapshot);
+      const buildEnqueuedSnapshot = (
+        base: MusicRoomSnapshot,
+        baseDbVersion: number,
+      ): { snapshot: MusicRoomSnapshot; startedNow: boolean } => {
+        const freshAdvanced = advanceExpiredTracks(base).snapshot;
+        const startsNow = !freshAdvanced.current;
+        if (!startsNow && freshAdvanced.queue.length >= MAX_QUEUE_LEN) {
+          throw new Error(`Fila cheia (máximo de ${MAX_QUEUE_LEN} músicas).`);
+        }
+        const readyNow = Date.now();
+        const nextVersion = Math.max(baseDbVersion, freshAdvanced.version) + 1;
+        return {
+          startedNow: startsNow,
+          snapshot: startsNow
+            ? {
+                ...freshAdvanced,
+                current: nextTrack,
+                is_playing: true,
+                started_at_ms: readyNow,
+                paused_offset_sec: 0,
+                server_now_ms: readyNow,
+                version: nextVersion,
+              }
+            : {
+                ...freshAdvanced,
+                queue: [...freshAdvanced.queue, nextTrack],
+                server_now_ms: readyNow,
+                version: nextVersion,
+              },
+        };
+      };
+
+      const prevDbVersion = latest.version;
+      const firstAttempt = buildEnqueuedSnapshot(
+        buildSnapshotFromState(latest, roomId),
+        prevDbVersion,
+      );
+
+      get().applySnapshot(firstAttempt.snapshot, {
+        forceSeek: firstAttempt.startedNow,
+      });
+      broadcastMusicSnapshot(firstAttempt.snapshot);
+
+      const conflict = await persistRoomSnapshot(
+        firstAttempt.snapshot,
+        prevDbVersion,
+      );
+      if (conflict) {
+        const alreadyPresent =
+          conflict.current?.track_uid === nextTrack.track_uid ||
+          conflict.queue.some((t) => t.track_uid === nextTrack.track_uid);
+        if (alreadyPresent) {
+          get().applySnapshot(conflict, { forceSeek: true });
+        } else {
+          const retry = buildEnqueuedSnapshot(conflict, conflict.version);
+          get().applySnapshot(retry.snapshot, { forceSeek: retry.startedNow });
+          broadcastMusicSnapshot(retry.snapshot);
+          const secondConflict = await persistRoomSnapshot(
+            retry.snapshot,
+            conflict.version,
+          );
+          if (secondConflict) {
+            get().applySnapshot(secondConflict, { forceSeek: true });
+          }
+        }
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       set({ error: msg });
@@ -599,6 +704,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     const roomId = state.boundRoomId;
     if (!roomId || !state.current) return;
 
+    const prevDbVersion = state.version;
     const now = Date.now();
     const curPos = state.getEstimatedPositionSec();
     const nextPlaying = !state.isPlaying;
@@ -612,14 +718,17 @@ export const useMusicStore = create<MusicState>((set, get) => ({
         : state.startedAtMs,
       paused_offset_sec: nextPlaying ? state.pausedOffsetSec : curPos,
       server_now_ms: now,
-      version: state.version + 1,
+      version: prevDbVersion + 1,
     };
 
     set({ loadingAction: true, error: null });
     try {
       get().applySnapshot(nextSnapshot);
       broadcastMusicSnapshot(nextSnapshot);
-      await persistRoomSnapshot(nextSnapshot);
+      const conflict = await persistRoomSnapshot(nextSnapshot, prevDbVersion);
+      if (conflict) {
+        get().applySnapshot(conflict, { forceSeek: true });
+      }
     } catch (err) {
       set({ error: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -627,19 +736,50 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     }
   },
 
-  skipTrack: async () => {
+  skipTrack: async (expectedTrackUid) => {
     const state = get();
     const roomId = state.boundRoomId;
     if (!roomId) return;
 
-    const nextQueue = [...state.queue];
-    const nextTrack = nextQueue.shift() ?? null;
+    const targetTrackUid = expectedTrackUid ?? state.current?.track_uid ?? null;
+    if (expectedTrackUid && state.current?.track_uid !== expectedTrackUid) {
+      return;
+    }
+
+    const candidateNext = state.queue[0] ?? null;
 
     set({ loadingAction: true, error: null });
     try {
-      if (nextTrack) {
-        await prepareVideoAudio(nextTrack.video_id);
+      if (candidateNext) {
+        await prepareVideoAudio(candidateNext.video_id);
       }
+
+      // Relê o estado após o prepare para impedir pulos duplicados (stampede)
+      let latest = get();
+      if (latest.boundRoomId !== roomId) return;
+      if (
+        targetTrackUid !== null &&
+        latest.current?.track_uid !== targetTrackUid
+      ) {
+        return;
+      }
+
+      const actualNext = latest.queue[0] ?? null;
+      if (actualNext && actualNext.video_id !== candidateNext?.video_id) {
+        await prepareVideoAudio(actualNext.video_id);
+        latest = get();
+        if (latest.boundRoomId !== roomId) return;
+        if (
+          targetTrackUid !== null &&
+          latest.current?.track_uid !== targetTrackUid
+        ) {
+          return;
+        }
+      }
+
+      const prevDbVersion = latest.version;
+      const nextQueue = [...latest.queue];
+      const nextTrack = nextQueue.shift() ?? null;
       const readyNow = Date.now();
       const nextSnapshot: MusicRoomSnapshot = {
         room_id: roomId,
@@ -649,12 +789,15 @@ export const useMusicStore = create<MusicState>((set, get) => ({
         started_at_ms: nextTrack ? readyNow : 0,
         paused_offset_sec: 0,
         server_now_ms: readyNow,
-        version: get().version + 1,
+        version: prevDbVersion + 1,
       };
 
       get().applySnapshot(nextSnapshot, { forceSeek: true });
       broadcastMusicSnapshot(nextSnapshot);
-      await persistRoomSnapshot(nextSnapshot);
+      const conflict = await persistRoomSnapshot(nextSnapshot, prevDbVersion);
+      if (conflict) {
+        get().applySnapshot(conflict, { forceSeek: true });
+      }
     } catch (err) {
       set({ error: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -667,6 +810,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     const roomId = state.boundRoomId;
     if (!roomId || !state.current) return;
 
+    const prevDbVersion = state.version;
     const maxDur = Math.max(
       state.actualDurationSec || 0,
       state.current.duration_sec || 0,
@@ -686,14 +830,17 @@ export const useMusicStore = create<MusicState>((set, get) => ({
         : state.startedAtMs,
       paused_offset_sec: clamped,
       server_now_ms: now,
-      version: state.version + 1,
+      version: prevDbVersion + 1,
     };
 
     set({ error: null });
     try {
       get().applySnapshot(nextSnapshot, { forceSeek: true });
       broadcastMusicSnapshot(nextSnapshot);
-      await persistRoomSnapshot(nextSnapshot);
+      const conflict = await persistRoomSnapshot(nextSnapshot, prevDbVersion);
+      if (conflict) {
+        get().applySnapshot(conflict, { forceSeek: true });
+      }
     } catch (err) {
       set({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -704,6 +851,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     const roomId = state.boundRoomId;
     if (!roomId) return;
 
+    const prevDbVersion = state.version;
     const nextQueue = state.queue.filter((t) => t.track_uid !== trackUid);
     if (nextQueue.length === state.queue.length) return;
 
@@ -716,14 +864,17 @@ export const useMusicStore = create<MusicState>((set, get) => ({
       started_at_ms: state.startedAtMs,
       paused_offset_sec: state.pausedOffsetSec,
       server_now_ms: now,
-      version: state.version + 1,
+      version: prevDbVersion + 1,
     };
 
     set({ loadingAction: true, error: null });
     try {
       get().applySnapshot(nextSnapshot);
       broadcastMusicSnapshot(nextSnapshot);
-      await persistRoomSnapshot(nextSnapshot);
+      const conflict = await persistRoomSnapshot(nextSnapshot, prevDbVersion);
+      if (conflict) {
+        get().applySnapshot(conflict, { forceSeek: true });
+      }
     } catch (err) {
       set({ error: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -736,6 +887,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     const roomId = state.boundRoomId;
     if (!roomId) return;
 
+    const prevDbVersion = state.version;
     const now = Date.now();
     const nextSnapshot: MusicRoomSnapshot = {
       room_id: roomId,
@@ -745,14 +897,17 @@ export const useMusicStore = create<MusicState>((set, get) => ({
       started_at_ms: 0,
       paused_offset_sec: 0,
       server_now_ms: now,
-      version: state.version + 1,
+      version: prevDbVersion + 1,
     };
 
     set({ loadingAction: true, error: null });
     try {
       get().applySnapshot(nextSnapshot);
       broadcastMusicSnapshot(nextSnapshot);
-      await persistRoomSnapshot(nextSnapshot);
+      const conflict = await persistRoomSnapshot(nextSnapshot, prevDbVersion);
+      if (conflict) {
+        get().applySnapshot(conflict, { forceSeek: true });
+      }
     } catch (err) {
       set({ error: err instanceof Error ? err.message : String(err) });
     } finally {

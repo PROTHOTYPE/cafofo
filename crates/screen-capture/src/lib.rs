@@ -1,12 +1,14 @@
 //! Window enumeration (with DWM cloak filtering and PNG Base64 icon extraction)
 //! and isolated per-window capture via `Windows.Graphics.Capture` (WGC).
 
+#[cfg(feature = "wgc")]
 pub mod wgc_capture;
 pub mod windows_enumerate;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+#[cfg(feature = "wgc")]
 pub use wgc_capture::{WgcWindowCapturer, WindowCaptureHandle};
 pub use windows_enumerate::{
     enumerate_visible_windows, extract_exe_icon_data_url, WindowInfo,

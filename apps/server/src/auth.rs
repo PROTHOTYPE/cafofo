@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use jsonwebtoken::jwk::JwkSet;
-use jsonwebtoken::{decode, decode_header, DecodingKey, Validation};
+use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use tokio::sync::RwLock;
 
@@ -374,6 +374,12 @@ impl SupabaseAuth {
 
     async fn verify_via_jwks(&self, token: &str) -> Result<AuthenticatedUser, String> {
         let header = decode_header(token).map_err(|e| format!("invalid JWT header: {e}"))?;
+        if matches!(
+            header.alg,
+            Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512
+        ) {
+            return Err("symmetric JWT algorithms are not valid for JWKS verification".to_string());
+        }
         let jwks = self.get_or_refresh_jwks(header.kid.as_deref()).await?;
 
         let jwk = if let Some(kid) = header.kid.as_deref() {
@@ -390,6 +396,14 @@ impl SupabaseAuth {
 
         let mut validation = Validation::new(header.alg);
         validation.set_audience(&["authenticated"]);
+        let primary_iss = format!("{}/auth/v1", self.supabase_url);
+        let mut allowed_iss = vec![primary_iss.clone()];
+        if primary_iss.contains("://localhost") {
+            allowed_iss.push(primary_iss.replacen("://localhost", "://127.0.0.1", 1));
+        } else if primary_iss.contains("://127.0.0.1") {
+            allowed_iss.push(primary_iss.replacen("://127.0.0.1", "://localhost", 1));
+        }
+        validation.set_issuer(&allowed_iss);
         validation.validate_exp = true;
 
         let token_data = decode::<SupabaseClaims>(token, &decoding_key, &validation)

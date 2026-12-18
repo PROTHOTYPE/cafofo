@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState, type FormEvent } from "react";
 import * as ContextMenu from "@radix-ui/react-context-menu";
 import * as Popover from "@radix-ui/react-popover";
 import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
@@ -48,22 +48,22 @@ import {
 } from "../lib/tauri";
 import {
   buildMemberCardData,
-  formatMemberGameElapsed,
   MemberContextMenuContent,
   MemberInspectAndKickDialogs,
 } from "./MemberContextMenu";
+import { ElapsedGameTimer } from "./ElapsedGameTimer";
 import {
   AvatarWithFrame,
   ProfileCardPreview,
   type ProfileCardData,
 } from "./ProfileCardPreview";
 import { MusicBotPanel } from "./MusicBotPanel";
-import {
-  ServerRolesManagerDialog,
-  type ServerRolesManagerDialogProps,
-} from "./ServerRolesManagerDialog";
 
-export { ServerRolesManagerDialog, type ServerRolesManagerDialogProps };
+const ServerRolesManagerDialog = lazy(() =>
+  import("./ServerRolesManagerDialog").then((m) => ({
+    default: m.ServerRolesManagerDialog,
+  })),
+);
 
 const EMPTY_MEMBERS: ServerMemberWithProfile[] = [];
 const EMPTY_CHANNELS: ChannelRow[] = [];
@@ -136,7 +136,6 @@ export function MembersPresencePanel({
   const joinVoiceChannel = useVoiceStore((s) => s.joinVoiceChannel);
   const movePeerToRoom = useVoiceStore((s) => s.movePeerToRoom);
 
-  const [nowMs, setNowMs] = useState(() => Date.now());
   const [customGames, setCustomGames] = useState<KnownGameEntry[]>(() =>
     loadSavedCustomGames(),
   );
@@ -157,22 +156,6 @@ export function MembersPresencePanel({
   } | null>(null);
   const [kickCandidate, setKickCandidate] =
     useState<ServerMemberWithProfile | null>(null);
-
-  const hasAnyActiveGame =
-    Boolean(currentGame?.started_at_ms) ||
-    Object.values(gameByUser).some((g) => Boolean(g?.started_at_ms)) ||
-    Object.values(onlineMap).some((p) =>
-      Boolean(p?.game_presence?.started_at_ms),
-    );
-
-  useEffect(() => {
-    if (!hasAnyActiveGame) return;
-    const id = setInterval(() => {
-      if (typeof document !== "undefined" && document.hidden) return;
-      setNowMs(Date.now());
-    }, 1000);
-    return () => clearInterval(id);
-  }, [hasAnyActiveGame]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -597,9 +580,6 @@ export function MembersPresencePanel({
                 m.profile?.card_accent_color || badge.color || "#B91C1C";
               const vol = userVolumes[m.user_id] ?? 100;
               const isSelf = m.user_id === selfUserId;
-              const elapsedStr = activeGame?.started_at_ms
-                ? formatMemberGameElapsed(activeGame.started_at_ms, nowMs)
-                : null;
               const memberVoiceChannelId = getMemberVoiceChannelId(m.user_id);
               const memberVoiceChannel = memberVoiceChannelId
                 ? voiceChannels.find((vc) => vc.id === memberVoiceChannelId) ??
@@ -629,7 +609,7 @@ export function MembersPresencePanel({
                 role: m.role,
                 status,
                 activeGame,
-                elapsedStr,
+                elapsedStr: null,
                 gameIconUrl: activeGameIconUrl,
               });
 
@@ -796,11 +776,12 @@ export function MembersPresencePanel({
                                     {activeGame.game_name}
                                   </span>
                                 </span>
-                                {elapsedStr && (
-                                  <span className="font-mono text-[10px] text-[#A1A1AA] bg-[#09090B] px-1.5 py-0.5 rounded hairline-box shrink-0">
-                                    {elapsedStr}
-                                  </span>
-                                )}
+                                {activeGame.started_at_ms ? (
+                                  <ElapsedGameTimer
+                                    startedAtMs={activeGame.started_at_ms}
+                                    className="font-mono text-[10px] text-[#A1A1AA] bg-[#09090B] px-1.5 py-0.5 rounded hairline-box shrink-0"
+                                  />
+                                ) : null}
                               </div>
                             )}
                           </div>
@@ -882,9 +863,12 @@ export function MembersPresencePanel({
             {currentGame?.game_name ? (
               <span className="text-[#FAFAFA] truncate">
                 {currentGame.game_name}{" "}
-                <span className="text-[#EF4444]">
-                  {formatMemberGameElapsed(currentGame.started_at_ms, nowMs)}
-                </span>
+                {currentGame.started_at_ms ? (
+                  <ElapsedGameTimer
+                    startedAtMs={currentGame.started_at_ms}
+                    className="text-[#EF4444]"
+                  />
+                ) : null}
               </span>
             ) : (
               <span className="truncate">Game Detector</span>
@@ -1028,12 +1012,16 @@ export function MembersPresencePanel({
       </div>
 
       {/* Modal: Gerenciar Cargos & Tags do Servidor */}
-      <ServerRolesManagerDialog
-        open={rolesModalOpen}
-        onOpenChange={setRolesModalOpen}
-        serverId={activeServerId}
-        serverName={activeServer?.name}
-      />
+      {rolesModalOpen && (
+        <Suspense fallback={null}>
+          <ServerRolesManagerDialog
+            open={rolesModalOpen}
+            onOpenChange={setRolesModalOpen}
+            serverId={activeServerId}
+            serverName={activeServer?.name}
+          />
+        </Suspense>
+      )}
 
       {/* Modal: Ver Cartão de Perfil pelo Menu de Contexto */}
       <MemberInspectAndKickDialogs

@@ -218,12 +218,37 @@
     animation: cyber-pulse 6s ease-in-out infinite;
   }
 
+  /* Pulsos 100% GPU Compositor (transform + opacity em ::after — zero repaint de box-shadow na CPU) */
   .animate-radar-pulse {
-    animation: radar-pulse 1.75s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+    position: relative;
+    box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.8);
+  }
+
+  .animate-radar-pulse::after {
+    content: "";
+    position: absolute;
+    inset: -1px;
+    border-radius: inherit;
+    border: 1.5px solid rgba(16, 185, 129, 0.85);
+    pointer-events: none;
+    will-change: transform, opacity;
+    animation: radar-pulse-dot 1.75s cubic-bezier(0.22, 1, 0.36, 1) infinite;
   }
 
   .animate-radar-pulse-crimson {
-    animation: radar-pulse-crimson 1.65s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+    position: relative;
+    box-shadow: 0 0 0 1.5px rgba(239, 68, 68, 0.9);
+  }
+
+  .animate-radar-pulse-crimson::after {
+    content: "";
+    position: absolute;
+    inset: -2px;
+    border-radius: inherit;
+    border: 2px solid rgba(239, 68, 68, 0.82);
+    pointer-events: none;
+    will-change: transform, opacity;
+    animation: radar-pulse-ring 1.65s cubic-bezier(0.22, 1, 0.36, 1) infinite;
   }
 
   /* Transição suave para painéis/modais em containers flex (não sobrescreve Popper) */
@@ -432,6 +457,25 @@ html.cafofo-window-hidden *::after {
   transition: none !important;
 }
 
+/* Modo PC Fraco (opcional nas configs): desliga blur, animações contínuas e transições pesadas */
+html.cafofo-low-spec .scoped-glass {
+  background-color: #101014 !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55) !important;
+}
+
+html.cafofo-low-spec *,
+html.cafofo-low-spec *::before,
+html.cafofo-low-spec *::after {
+  animation: none !important;
+  transition-duration: 0ms !important;
+}
+
+html.cafofo-low-spec .card-theme-overlay {
+  display: none !important;
+}
+
 @keyframes cafofo-boot {
   0% {
     opacity: 0;
@@ -475,39 +519,33 @@ html.cafofo-window-hidden *::after {
   }
 }
 
-@keyframes radar-pulse {
+@keyframes radar-pulse-dot {
   0% {
-    box-shadow:
-      0 0 0 0 rgba(16, 185, 129, 0.65),
-      0 0 0 1.5px rgba(16, 185, 129, 0.9);
+    transform: scale(1);
+    opacity: 0.85;
   }
   70% {
-    box-shadow:
-      0 0 0 8px rgba(16, 185, 129, 0),
-      0 0 0 1.5px rgba(16, 185, 129, 0.95);
+    transform: scale(2.1);
+    opacity: 0;
   }
   100% {
-    box-shadow:
-      0 0 0 0 rgba(16, 185, 129, 0),
-      0 0 0 1px rgba(16, 185, 129, 0.7);
+    transform: scale(2.1);
+    opacity: 0;
   }
 }
 
-@keyframes radar-pulse-crimson {
+@keyframes radar-pulse-ring {
   0% {
-    box-shadow:
-      0 0 0 0 rgba(239, 68, 68, 0.68),
-      0 0 0 1.5px rgba(185, 28, 28, 0.95);
+    transform: scale(1);
+    opacity: 0.82;
   }
   70% {
-    box-shadow:
-      0 0 0 9px rgba(239, 68, 68, 0),
-      0 0 0 1.5px rgba(239, 68, 68, 0.95);
+    transform: scale(1.16);
+    opacity: 0;
   }
   100% {
-    box-shadow:
-      0 0 0 0 rgba(239, 68, 68, 0),
-      0 0 0 1px rgba(185, 28, 28, 0.75);
+    transform: scale(1.16);
+    opacity: 0;
   }
 }
 

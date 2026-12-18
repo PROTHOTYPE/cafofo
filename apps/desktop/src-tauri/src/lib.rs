@@ -1,3 +1,4 @@
+mod audio_bridge;
 mod runtime;
 
 use std::sync::{
@@ -5,10 +6,11 @@ use std::sync::{
     Arc,
 };
 
-use cafofo_audio_engine::AudioDeviceInfo;
+use audio_bridge::AudioBridgeInfo;
+use cafofo_audio_engine::{AudioDeviceInfo, LoopbackMode, LoopbackTargetMode};
 use cafofo_game_detector::{ActiveGameSession, DetectedProcess, KnownGameEntry};
 use cafofo_screen_capture::{extract_exe_icon_data_url, WindowInfo};
-use runtime::{AudioStatus, CafofoRuntime};
+use runtime::CafofoRuntime;
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -19,6 +21,39 @@ use tauri_plugin_autostart::ManagerExt as AutostartManagerExt;
 #[tauri::command]
 fn health_check() -> &'static str {
     "ok"
+}
+
+#[cfg(target_os = "windows")]
+fn trim_process_working_set() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn SetProcessWorkingSetSize(
+            h_process: *mut std::ffi::c_void,
+            dw_minimum_working_set_size: usize,
+            dw_maximum_working_set_size: usize,
+        ) -> i32;
+    }
+
+    unsafe {
+        let handle = GetCurrentProcess();
+        let _ = SetProcessWorkingSetSize(handle, usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn trim_process_working_set() {}
+
+#[tauri::command]
+fn trim_memory() {
+    trim_process_working_set();
+}
+
+#[tauri::command]
+async fn get_audio_bridge_info(
+    runtime: State<'_, Arc<CafofoRuntime>>,
+) -> Result<AudioBridgeInfo, String> {
+    runtime.audio_bridge_info().await
 }
 
 #[tauri::command]
@@ -34,56 +69,66 @@ fn list_capture_windows(runtime: State<'_, Arc<CafofoRuntime>>) -> Result<Vec<Wi
 }
 
 #[tauri::command]
-async fn join_voice_room(
+async fn start_native_mic(
     runtime: State<'_, Arc<CafofoRuntime>>,
-    url: String,
-    token: String,
-    mic_device_id: Option<String>,
-) -> Result<(), String> {
-    runtime.join_voice_room(url, token, mic_device_id).await
-}
-
-#[tauri::command]
-async fn leave_voice_room(runtime: State<'_, Arc<CafofoRuntime>>) -> Result<(), String> {
-    runtime.leave_voice_room().await
-}
-
-#[tauri::command]
-fn set_voice_controls(
-    runtime: State<'_, Arc<CafofoRuntime>>,
-    muted: Option<bool>,
-    deafened: Option<bool>,
-    rnnoise_enabled: Option<bool>,
-) {
-    runtime.set_voice_controls(muted, deafened, rnnoise_enabled);
-}
-
-#[tauri::command]
-fn set_push_to_talk_key(runtime: State<'_, Arc<CafofoRuntime>>, vk_code: Option<u16>) {
-    runtime.set_push_to_talk_key(vk_code);
-}
-
-#[tauri::command]
-async fn get_audio_status(runtime: State<'_, Arc<CafofoRuntime>>) -> Result<AudioStatus, String> {
-    Ok(runtime.audio_status().await)
-}
-
-#[tauri::command]
-async fn start_window_share(
-    runtime: State<'_, Arc<CafofoRuntime>>,
-    hwnd: isize,
-    pid: u32,
-    target_fps: Option<u32>,
-    share_audio: Option<bool>,
+    device_id: Option<String>,
+    rnnoise_enabled: bool,
+    vad_gate_threshold: Option<f32>,
+    input_gain: Option<f32>,
 ) -> Result<(), String> {
     runtime
-        .start_window_share(hwnd, pid, target_fps, share_audio)
+        .start_native_mic(device_id, rnnoise_enabled, vad_gate_threshold, input_gain)
         .await
 }
 
 #[tauri::command]
-async fn stop_window_share(runtime: State<'_, Arc<CafofoRuntime>>) -> Result<(), String> {
-    runtime.stop_window_share().await
+async fn stop_native_mic(runtime: State<'_, Arc<CafofoRuntime>>) -> Result<(), String> {
+    runtime.stop_native_mic().await;
+    Ok(())
+}
+
+#[tauri::command]
+fn update_native_mic_controls(
+    runtime: State<'_, Arc<CafofoRuntime>>,
+    muted: Option<bool>,
+    deafened: Option<bool>,
+    rnnoise_enabled: Option<bool>,
+    vad_gate_threshold: Option<f32>,
+    input_gain: Option<f32>,
+    mic_test_mode: Option<bool>,
+) {
+    runtime.update_native_mic_controls(
+        muted,
+        deafened,
+        rnnoise_enabled,
+        vad_gate_threshold,
+        input_gain,
+        mic_test_mode,
+    );
+}
+
+#[tauri::command]
+async fn start_wasapi_loopback(
+    runtime: State<'_, Arc<CafofoRuntime>>,
+    target_mode: LoopbackTargetMode,
+    target_pid: Option<u32>,
+) -> Result<LoopbackMode, String> {
+    runtime.start_wasapi_loopback(target_mode, target_pid).await
+}
+
+#[tauri::command]
+async fn stop_wasapi_loopback(runtime: State<'_, Arc<CafofoRuntime>>) -> Result<(), String> {
+    runtime.stop_wasapi_loopback().await;
+    Ok(())
+}
+
+#[tauri::command]
+fn set_push_to_talk_config(
+    runtime: State<'_, Arc<CafofoRuntime>>,
+    vk_code: Option<u16>,
+    in_voice_call: bool,
+) {
+    runtime.set_push_to_talk_config(vk_code, in_voice_call);
 }
 
 #[tauri::command]
@@ -183,10 +228,15 @@ pub fn run() {
     let allow_exit_for_window = Arc::clone(&allow_exit);
     let launched_from_autostart = std::env::args().any(|arg| arg == "--autostart");
 
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    let mut builder = tauri::Builder::default();
+    #[cfg(not(debug_assertions))]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_and_focus_main_window(app);
-        }))
+        }));
+    }
+
+    builder
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--autostart"]),
@@ -260,12 +310,14 @@ pub fn run() {
             }
             let _tray = tray_builder.build(app)?;
 
-            // Se não iniciou junto com o Windows, exibe a janela normalmente
             if !launched_from_autostart {
                 show_and_focus_main_window(&app_handle);
             }
 
+            runtime_for_setup.init_ptt_monitor(app_handle.clone());
+
             tauri::async_runtime::spawn(async move {
+                let _ = runtime_for_setup.audio_bridge_info().await;
                 runtime_for_setup
                     .init_game_detector(app_handle, custom_games_file)
                     .await;
@@ -278,20 +330,22 @@ pub fn run() {
                 if window.label() == "main" && !allow_exit_for_window.load(Ordering::SeqCst) {
                     api.prevent_close();
                     let _ = window.hide();
+                    trim_process_working_set();
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
             health_check,
+            trim_memory,
+            get_audio_bridge_info,
             list_audio_input_devices,
             list_capture_windows,
-            join_voice_room,
-            leave_voice_room,
-            set_voice_controls,
-            set_push_to_talk_key,
-            get_audio_status,
-            start_window_share,
-            stop_window_share,
+            start_native_mic,
+            stop_native_mic,
+            update_native_mic_controls,
+            start_wasapi_loopback,
+            stop_wasapi_loopback,
+            set_push_to_talk_config,
             set_game_catalog,
             sync_custom_games,
             extract_exe_icon,

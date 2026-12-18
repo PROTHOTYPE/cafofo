@@ -1,4 +1,7 @@
-import type { CafofoSupabaseClient } from "../supabase/client";
+import {
+  readSupabaseEnvConfig,
+  type CafofoSupabaseClient,
+} from "../supabase/client";
 import type {
   AvatarFrameStyle,
   ProfileCardTheme,
@@ -64,6 +67,11 @@ export const VALID_CARD_THEMES: ReadonlyArray<ProfileCardTheme> = [
 ];
 
 const HEX_COLOR_RE = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+const MAX_BANNER_GRADIENT_LEN = 300;
+const SAFE_GRADIENT_CHARS_RE = /^[a-zA-Z0-9#%,.\s()+-]+$/;
+const UNSAFE_CSS_TOKEN_RE = /url\s*\(|expression\s*\(|@import|;|[{}<>\\"']/i;
+const GRADIENT_FN_PREFIX_RE = /^(linear|radial|conic)-gradient\(/i;
+const STORAGE_PUBLIC_PREFIX = "/storage/v1/object/public/";
 
 export function validateHexColor(value: string | null | undefined): string | null {
   if (value === null || value === undefined) return null;
@@ -73,6 +81,130 @@ export function validateHexColor(value: string | null | undefined): string | nul
     throw new Error(`Cor hexadecimal inválida: "${trimmed}"`);
   }
   return trimmed;
+}
+
+function splitTopLevelCssList(input: string): string[] | null {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+      if (depth < 0) return null;
+    } else if (ch === "," && depth === 0) {
+      parts.push(input.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  if (depth !== 0) return null;
+  parts.push(input.slice(start).trim());
+  return parts;
+}
+
+export function isSafeBannerGradient(value: string | null | undefined): boolean {
+  if (!value) return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > MAX_BANNER_GRADIENT_LEN) return false;
+  if (UNSAFE_CSS_TOKEN_RE.test(trimmed)) return false;
+  if (!SAFE_GRADIENT_CHARS_RE.test(trimmed)) return false;
+  const layers = splitTopLevelCssList(trimmed);
+  if (!layers || layers.length === 0 || layers.length > 4) return false;
+  return layers.every(
+    (layer) => GRADIENT_FN_PREFIX_RE.test(layer) && layer.endsWith(")"),
+  );
+}
+
+export function validateBannerGradient(
+  value: string | null | undefined,
+): string | null {
+  if (value === null || value === undefined) return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (!isSafeBannerGradient(trimmed)) {
+    throw new Error("Gradiente de banner inválido.");
+  }
+  return trimmed;
+}
+
+export function sanitizeBannerGradient(
+  value: string | null | undefined,
+): string | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  return isSafeBannerGradient(trimmed) ? trimmed : null;
+}
+
+function isLocalhostHost(hostname: string): boolean {
+  const clean = hostname.trim().replace(/^\[|\]$/g, "").toLowerCase();
+  return clean === "localhost" || clean === "127.0.0.1" || clean === "::1";
+}
+
+/**
+ * Verifies that a profile/server media URL belongs exclusively to the configured
+ * Supabase Storage public object path (prevents IP-tracking beacons and SSRF).
+ */
+export function isTrustedSupabaseMediaUrl(
+  url: string | null | undefined,
+  allowedBuckets?: readonly string[],
+  supabaseBaseUrl?: string,
+): boolean {
+  if (!url) return false;
+  const trimmed = url.trim();
+  if (!trimmed || /[\s"'()<>\\]/.test(trimmed)) return false;
+
+  const baseRaw = (supabaseBaseUrl ?? readSupabaseEnvConfig().url ?? "").trim();
+  if (!baseRaw) return false;
+
+  try {
+    const parsed = new URL(trimmed);
+    const expected = new URL(baseRaw);
+
+    const allowHttp =
+      expected.protocol === "http:" && isLocalhostHost(expected.hostname);
+    if (parsed.protocol !== "https:" && !(allowHttp && parsed.protocol === "http:")) {
+      return false;
+    }
+    if (parsed.origin !== expected.origin) {
+      return false;
+    }
+    if (parsed.username || parsed.password) {
+      return false;
+    }
+    if (!parsed.pathname.startsWith(STORAGE_PUBLIC_PREFIX)) {
+      return false;
+    }
+    const decodedPath = decodeURIComponent(parsed.pathname);
+    if (decodedPath.includes("..")) {
+      return false;
+    }
+    const relative = parsed.pathname.slice(STORAGE_PUBLIC_PREFIX.length);
+    const slashIdx = relative.indexOf("/");
+    if (slashIdx <= 0 || slashIdx === relative.length - 1) {
+      return false;
+    }
+    const bucket = relative.slice(0, slashIdx);
+    if (allowedBuckets && allowedBuckets.length > 0) {
+      return allowedBuckets.includes(bucket);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeTrustedMediaUrl(
+  url: string | null | undefined,
+  allowedBuckets?: readonly string[],
+  supabaseBaseUrl?: string,
+): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  return isTrustedSupabaseMediaUrl(trimmed, allowedBuckets, supabaseBaseUrl)
+    ? trimmed
+    : null;
 }
 
 export function validateImageFile(
@@ -173,7 +305,7 @@ export async function updateProfileIdentity(
     payload.banner_color = validateHexColor(fields.banner_color);
   }
   if (fields.banner_gradient !== undefined) {
-    payload.banner_gradient = fields.banner_gradient?.trim() || null;
+    payload.banner_gradient = validateBannerGradient(fields.banner_gradient);
   }
   if (fields.card_bg_color !== undefined) {
     payload.card_bg_color = validateHexColor(fields.card_bg_color);

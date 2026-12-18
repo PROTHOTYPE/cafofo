@@ -1,0 +1,89 @@
+services:
+  # LiveKit SFU em host network para encaminhar UDP 50000-60000 sem gargalo de NAT/proxy do Docker
+  livekit:
+    image: livekit/livekit-server:latest
+    container_name: cafofo-livekit
+    command: --config /etc/livekit.yaml
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Sidecar PO-Token para o yt-dlp contornar bloqueios anti-bot do YouTube em IPs de datacenter (ARM64/AMD64)
+  bgutil-pot:
+    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    container_name: cafofo-bgutil-pot
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:4416:4416"
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  # Servidor de sinalização Axum + Bot de Música (escuta apenas em 127.0.0.1:3001 atrás do Caddy)
+  cafofo-server:
+    build:
+      context: ../..
+      dockerfile: apps/server/Dockerfile
+    container_name: cafofo-server
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      - livekit
+      - bgutil-pot
+    environment:
+      CAFOFO_HOST: "127.0.0.1"
+      CAFOFO_PORT: "3001"
+      CAFOFO_GRACE_PERIOD_MS: "${CAFOFO_GRACE_PERIOD_MS:-15000}"
+      RUST_LOG: "${RUST_LOG:-cafofo_server=info,tower_http=info}"
+      SUPABASE_URL: "${SUPABASE_URL}"
+      SUPABASE_PUBLISHABLE_KEY: "${SUPABASE_PUBLISHABLE_KEY}"
+      LIVEKIT_URL: "wss://${CAFOFO_RTC_DOMAIN}"
+      LIVEKIT_API_KEY: "${LIVEKIT_API_KEY}"
+      LIVEKIT_API_SECRET: "${LIVEKIT_API_SECRET}"
+      YTDLP_POT_PROVIDER_URL: "${YTDLP_POT_PROVIDER_URL:-http://127.0.0.1:4416}"
+      YTDLP_JS_RUNTIMES: "${YTDLP_JS_RUNTIMES:-deno}"
+      YTDLP_COOKIES_FILE: "${YTDLP_COOKIES_FILE:-}"
+      YTDLP_PROXY: "${YTDLP_PROXY:-}"
+    volumes:
+      - ./secrets:/etc/cafofo:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Proxy reverso HTTPS/WSS automático (Let's Encrypt) para api.* e rtc.*
+  caddy:
+    image: caddy:2-alpine
+    container_name: cafofo-caddy
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      - cafofo-server
+      - livekit
+    environment:
+      CAFOFO_API_DOMAIN: "${CAFOFO_API_DOMAIN}"
+      CAFOFO_RTC_DOMAIN: "${CAFOFO_RTC_DOMAIN}"
+      ACME_EMAIL: "${ACME_EMAIL}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  caddy_data:
+  caddy_config:

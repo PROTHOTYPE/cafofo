@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { isLowSpecModeEnabled } from "./lowSpecMode";
 
 const SCRAMBLE_GLYPHS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/#*+-=";
 
@@ -9,7 +10,7 @@ export function useTextScramble(targetText: string, active = true, durationMs = 
   const [display, setDisplay] = useState(targetText);
 
   useEffect(() => {
-    if (!active || !targetText) {
+    if (!active || !targetText || isLowSpecModeEnabled()) {
       setDisplay(targetText);
       return;
     }

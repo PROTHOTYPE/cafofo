@@ -197,6 +197,9 @@ interface PresenceState {
   activePresenceChannel: RealtimeChannel | null;
   activeDbChannel: RealtimeChannel | null;
   activePresenceServerId: string | null;
+  pinnedVoiceChannel: RealtimeChannel | null;
+  pinnedVoiceServerId: string | null;
+  localVoiceServerId: string | null;
   isPresenceSubscribed: boolean;
 
   loadGameCatalog: () => Promise<GameCatalogRow[]>;
@@ -218,6 +221,7 @@ interface PresenceState {
   setLocalVoiceState: (
     voiceState: MemberVoiceRealtimeState | null,
     userId?: string,
+    voiceServerId?: string | null,
   ) => Promise<void>;
   setLocalSpeakingState: (speaking: boolean, userId?: string) => void;
   applyRemoteGamePresence: (update: GamePresenceUpdate) => void;
@@ -422,6 +426,9 @@ export const usePresenceStore = create<PresenceState>((set, get) => ({
   activePresenceChannel: null,
   activeDbChannel: null,
   activePresenceServerId: null,
+  pinnedVoiceChannel: null,
+  pinnedVoiceServerId: null,
+  localVoiceServerId: null,
   isPresenceSubscribed: false,
 
   loadGameCatalog: async () => {
@@ -467,13 +474,64 @@ export const usePresenceStore = create<PresenceState>((set, get) => ({
     bindingPresenceServerId = serverId;
 
     try {
-      if (current || get().activeDbChannel) {
-        await get().unbindServerPresence();
+      const supabase = getSupabaseClientOrThrow();
+      const prevChannel = get().activePresenceChannel;
+      const prevDbChannel = get().activeDbChannel;
+      const prevServerId = get().activePresenceServerId;
+      const activeVoiceState = get().localVoiceState;
+      const activeVoiceServerId = get().localVoiceServerId;
+
+      // Switch servers WITHOUT dropping voice presence in the server where the user is still in a call!
+      if (prevChannel || prevDbChannel) {
+        clearPresenceRetryTimer();
+        resetTrackScheduler();
+
+        const keepPrevAsPinnedVoice = Boolean(
+          prevChannel &&
+            prevServerId &&
+            prevServerId !== serverId &&
+            activeVoiceState?.channel_id &&
+            activeVoiceServerId === prevServerId,
+        );
+
+        set((prev) => ({
+          activePresenceChannel: null,
+          activeDbChannel: null,
+          activePresenceServerId: null,
+          isPresenceSubscribed: false,
+          pinnedVoiceChannel: keepPrevAsPinnedVoice
+            ? prevChannel
+            : prev.pinnedVoiceChannel,
+          pinnedVoiceServerId: keepPrevAsPinnedVoice
+            ? prevServerId
+            : prev.pinnedVoiceServerId,
+        }));
+
+        if (prevChannel && !keepPrevAsPinnedVoice) {
+          if (userId && isChannelJoined(prevChannel)) {
+            await sendBroadcastIfJoined(prevChannel, "presence_leaving", {
+              user_id: userId,
+            });
+            await prevChannel.untrack().catch(() => {});
+          }
+          await supabase.removeChannel(prevChannel).catch(() => {});
+        }
+        if (prevDbChannel) {
+          await supabase.removeChannel(prevDbChannel).catch(() => {});
+        }
+      }
+
+      // If returning to the server that owns our pinned voice channel, cleanly replace the pinned copy
+      if (get().pinnedVoiceChannel && get().pinnedVoiceServerId === serverId) {
+        const oldPinned = get().pinnedVoiceChannel;
+        set({ pinnedVoiceChannel: null, pinnedVoiceServerId: null });
+        if (oldPinned) {
+          await supabase.removeChannel(oldPinned).catch(() => {});
+        }
       }
 
       set({ localStatus: resolvedStatus });
 
-      const supabase = getSupabaseClientOrThrow();
       const accessToken = useAuthStore.getState().session?.access_token;
       if (accessToken) {
         await supabase.realtime.setAuth(accessToken).catch(() => {});
@@ -483,11 +541,20 @@ export const usePresenceStore = create<PresenceState>((set, get) => ({
         return;
       }
 
+      const voiceForThisServer = (): MemberVoiceRealtimeState | null => {
+        const s = get();
+        if (!s.localVoiceState?.channel_id) return null;
+        if (s.localVoiceServerId && s.localVoiceServerId !== serverId) {
+          return null;
+        }
+        return s.localVoiceState;
+      };
+
       const buildCurrentSelfPayload = (): MemberRealtimePresence => ({
         user_id: userId,
         status: get().localStatus,
         game_presence: get().currentGame,
-        voice_state: sanitizeVoiceForTrack(get().localVoiceState),
+        voice_state: sanitizeVoiceForTrack(voiceForThisServer()),
         updated_at: Date.now(),
         sender_session: LOCAL_SESSION_ID,
         sender_seq: nextSenderSeq(),
@@ -597,7 +664,7 @@ export const usePresenceStore = create<PresenceState>((set, get) => ({
           user_id: userId,
           status: get().localStatus,
           game_presence: get().currentGame,
-          voice_state: get().localVoiceState,
+          voice_state: voiceForThisServer(),
           updated_at: localNow,
         };
 
@@ -955,12 +1022,16 @@ export const usePresenceStore = create<PresenceState>((set, get) => ({
 
   notifyLeaving: () => {
     const channel = get().activePresenceChannel;
+    const pinned = get().pinnedVoiceChannel;
     const userId = useAuthStore.getState().user?.id;
-    if (channel && userId && isChannelJoined(channel)) {
-      void sendBroadcastIfJoined(channel, "presence_leaving", {
-        user_id: userId,
-      });
-      void channel.untrack().catch(() => {});
+    if (!userId) return;
+    for (const ch of [channel, pinned]) {
+      if (ch && isChannelJoined(ch)) {
+        void sendBroadcastIfJoined(ch, "presence_leaving", {
+          user_id: userId,
+        });
+        void ch.untrack().catch(() => {});
+      }
     }
   },
 
@@ -970,6 +1041,7 @@ export const usePresenceStore = create<PresenceState>((set, get) => ({
 
     const channel = get().activePresenceChannel;
     const dbChannel = get().activeDbChannel;
+    const pinned = get().pinnedVoiceChannel;
     const userId = useAuthStore.getState().user?.id;
 
     // Clear active pointers FIRST so the CLOSED callback never schedules a reconnect
@@ -977,21 +1049,25 @@ export const usePresenceStore = create<PresenceState>((set, get) => ({
       activePresenceChannel: null,
       activeDbChannel: null,
       activePresenceServerId: null,
+      pinnedVoiceChannel: null,
+      pinnedVoiceServerId: null,
       isPresenceSubscribed: false,
       localVoiceState: null,
+      localVoiceServerId: null,
     });
 
     const supabase = getSupabaseClientOrThrow();
-    if (channel) {
-      if (userId && isChannelJoined(channel)) {
-        // Await broadcast & untrack + brief flush BEFORE removing channel so peers see offline immediately
-        await sendBroadcastIfJoined(channel, "presence_leaving", {
-          user_id: userId,
-        });
-        await channel.untrack().catch(() => {});
-        await new Promise((resolve) => setTimeout(resolve, 80));
+    for (const ch of [channel, pinned]) {
+      if (ch) {
+        if (userId && isChannelJoined(ch)) {
+          await sendBroadcastIfJoined(ch, "presence_leaving", {
+            user_id: userId,
+          });
+          await ch.untrack().catch(() => {});
+          await new Promise((resolve) => setTimeout(resolve, 60));
+        }
+        await supabase.removeChannel(ch).catch(() => {});
       }
-      await supabase.removeChannel(channel).catch(() => {});
     }
     if (dbChannel) {
       await supabase.removeChannel(dbChannel).catch(() => {});
@@ -1104,16 +1180,26 @@ export const usePresenceStore = create<PresenceState>((set, get) => ({
     }
   },
 
-  setLocalVoiceState: async (voiceState, userId) => {
+  setLocalVoiceState: async (voiceState, userId, voiceServerId) => {
     const resolvedUserId = userId ?? useAuthStore.getState().user?.id;
     const normalizedVoice =
       voiceState && voiceState.channel_id ? { ...voiceState } : null;
-    set({ localVoiceState: normalizedVoice });
+    const prevVoiceServerId = get().localVoiceServerId;
+    const resolvedVoiceServerId = normalizedVoice
+      ? (voiceServerId !== undefined
+          ? voiceServerId
+          : (prevVoiceServerId ?? get().activePresenceServerId))
+      : null;
 
-    const serverId = get().activePresenceServerId;
+    set({
+      localVoiceState: normalizedVoice,
+      localVoiceServerId: resolvedVoiceServerId,
+    });
+
+    const targetServerId = resolvedVoiceServerId ?? prevVoiceServerId ?? get().activePresenceServerId;
     const now = Date.now();
-    if (serverId && resolvedUserId) {
-      const prevMap = get().onlineByServer[serverId] ?? {};
+    if (targetServerId && resolvedUserId) {
+      const prevMap = get().onlineByServer[targetServerId] ?? {};
       const existing = prevMap[resolvedUserId];
       const nextEntry: MemberRealtimePresence = {
         user_id: resolvedUserId,
@@ -1129,13 +1215,24 @@ export const usePresenceStore = create<PresenceState>((set, get) => ({
       set((prev) => ({
         onlineByServer: {
           ...prev.onlineByServer,
-          [serverId]: nextMap,
+          [targetServerId]: nextMap,
         },
       }));
     }
 
-    const channel = get().activePresenceChannel;
-    if (channel && resolvedUserId && isChannelJoined(channel)) {
+    const pinnedChannel = get().pinnedVoiceChannel;
+    const pinnedServerId = get().pinnedVoiceServerId;
+    const activeChannel = get().activePresenceChannel;
+    const activeServerId = get().activePresenceServerId;
+
+    const targetChannel =
+      pinnedChannel && targetServerId && pinnedServerId === targetServerId
+        ? pinnedChannel
+        : activeServerId === targetServerId
+          ? activeChannel
+          : null;
+
+    if (targetChannel && resolvedUserId && isChannelJoined(targetChannel)) {
       const payload: MemberRealtimePresence = {
         user_id: resolvedUserId,
         status: get().localStatus,
@@ -1146,11 +1243,28 @@ export const usePresenceStore = create<PresenceState>((set, get) => ({
         sender_seq: nextSenderSeq(),
       };
       await sendBroadcastIfJoined(
-        channel,
+        targetChannel,
         "voice_state_sync",
         payload as unknown as Record<string, unknown>,
       );
-      schedulePresenceTrack(channel, payload);
+      if (targetChannel === activeChannel) {
+        schedulePresenceTrack(targetChannel, payload);
+      } else {
+        await targetChannel.track(payload).catch(() => {});
+      }
+    }
+
+    // If user left voice while viewing another server, release the pinned voice channel cleanly
+    if (!normalizedVoice && pinnedChannel) {
+      set({ pinnedVoiceChannel: null, pinnedVoiceServerId: null });
+      const supabase = getSupabaseClientOrThrow();
+      if (resolvedUserId && isChannelJoined(pinnedChannel)) {
+        await sendBroadcastIfJoined(pinnedChannel, "presence_leaving", {
+          user_id: resolvedUserId,
+        });
+        await pinnedChannel.untrack().catch(() => {});
+      }
+      await supabase.removeChannel(pinnedChannel).catch(() => {});
     }
   },
 
@@ -1166,7 +1280,7 @@ export const usePresenceStore = create<PresenceState>((set, get) => ({
     };
     set({ localVoiceState: updatedVoice });
 
-    const serverId = get().activePresenceServerId;
+    const serverId = get().localVoiceServerId ?? get().activePresenceServerId;
     if (serverId) {
       set((prev) => {
         const currentMap = prev.onlineByServer[serverId] ?? {};
@@ -1191,7 +1305,12 @@ export const usePresenceStore = create<PresenceState>((set, get) => ({
     if (now - lastSpeakingBroadcastAt < SPEAKING_BROADCAST_MIN_INTERVAL_MS) {
       return;
     }
-    const channel = get().activePresenceChannel;
+    const channel =
+      get().pinnedVoiceChannel && get().pinnedVoiceServerId === serverId
+        ? get().pinnedVoiceChannel
+        : get().activePresenceServerId === serverId
+          ? get().activePresenceChannel
+          : null;
     if (isChannelJoined(channel)) {
       lastSpeakingBroadcastAt = now;
       void sendBroadcastIfJoined(channel, "voice_speaking_sync", {

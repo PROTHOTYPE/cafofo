@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path as FsPath, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -18,9 +18,92 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 
-const MUSIC_CACHE_DIR: &str = "/tmp/cafofo-music";
-const YTDLP_CACHE_DIR: &str = "/tmp/yt-dlp-cache";
 const MAX_CACHED_AUDIO_FILES: usize = 20;
+const SEARCH_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(10);
+const MAX_SEARCHES_PER_WINDOW: usize = 6;
+const PREPARE_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(10);
+const MAX_PREPARES_PER_WINDOW: usize = 10;
+const MAX_CONCURRENT_YTDLP_SEARCHES: usize = 2;
+const SEARCH_PERMIT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn music_cache_dir() -> PathBuf {
+    std::env::temp_dir().join("cafofo-music")
+}
+
+fn ytdlp_cache_dir() -> PathBuf {
+    std::env::temp_dir().join("yt-dlp-cache")
+}
+
+#[derive(Debug, Clone, Default)]
+struct YtdlpRuntimeConfig {
+    pot_provider_url: Option<String>,
+    cookies_file: Option<String>,
+    proxy_url: Option<String>,
+    js_runtimes: Option<String>,
+}
+
+impl YtdlpRuntimeConfig {
+    fn from_env() -> Self {
+        let read = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        Self {
+            pot_provider_url: read("YTDLP_POT_PROVIDER_URL"),
+            cookies_file: read("YTDLP_COOKIES_FILE"),
+            proxy_url: read("YTDLP_PROXY"),
+            js_runtimes: read("YTDLP_JS_RUNTIMES"),
+        }
+    }
+
+    fn extra_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(ref pot_url) = self.pot_provider_url {
+            args.push("--extractor-args".to_string());
+            args.push(format!("youtubepot-bgutilhttp:base_url={pot_url}"));
+        }
+        if let Some(ref js_rt) = self.js_runtimes {
+            args.push("--js-runtimes".to_string());
+            args.push(js_rt.clone());
+        }
+        if let Some(ref cookies) = self.cookies_file {
+            if FsPath::new(cookies).is_file() {
+                args.push("--cookies".to_string());
+                args.push(cookies.clone());
+            } else {
+                tracing::warn!(
+                    path = %cookies,
+                    "YTDLP_COOKIES_FILE is configured but file does not exist; continuing without cookies"
+                );
+            }
+        }
+        if let Some(ref proxy) = self.proxy_url {
+            args.push("--proxy".to_string());
+            args.push(proxy.clone());
+        }
+        args
+    }
+}
+
+pub fn ytdlp_pot_configured() -> bool {
+    YtdlpRuntimeConfig::from_env().pot_provider_url.is_some()
+}
+
+pub fn ytdlp_cookies_configured() -> bool {
+    YtdlpRuntimeConfig::from_env()
+        .cookies_file
+        .as_deref()
+        .is_some_and(|p| FsPath::new(p).is_file())
+}
+
+fn apply_ytdlp_runtime_args(cmd: &mut Command) {
+    let cfg = YtdlpRuntimeConfig::from_env();
+    for arg in cfg.extra_args() {
+        cmd.arg(arg);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MusicSearchResult {
@@ -44,6 +127,10 @@ type InFlightDownloadRx = watch::Receiver<Option<Result<CachedAudioFile, String>
 pub struct MusicHub {
     in_flight_downloads: Arc<Mutex<HashMap<String, InFlightDownloadRx>>>,
     download_semaphore: Arc<Semaphore>,
+    search_semaphore: Arc<Semaphore>,
+    search_rate_limits: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
+    prepare_rate_limits: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
+    http: reqwest::Client,
 }
 
 impl Default for MusicHub {
@@ -51,8 +138,50 @@ impl Default for MusicHub {
         Self {
             in_flight_downloads: Arc::new(Mutex::new(HashMap::new())),
             download_semaphore: Arc::new(Semaphore::new(2)),
+            search_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_YTDLP_SEARCHES)),
+            search_rate_limits: Arc::new(Mutex::new(HashMap::new())),
+            prepare_rate_limits: Arc::new(Mutex::new(HashMap::new())),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(6))
+                .build()
+                .expect("failed to build music reqwest client"),
         }
     }
+}
+
+fn check_user_rate_limit(
+    buckets: &mut HashMap<String, VecDeque<Instant>>,
+    user_id: &str,
+    now: Instant,
+    max_requests: usize,
+    window: Duration,
+) -> bool {
+    if buckets.len() > 512 {
+        buckets.retain(|_, q| {
+            while let Some(&front) = q.front() {
+                if now.saturating_duration_since(front) >= window {
+                    q.pop_front();
+                } else {
+                    break;
+                }
+            }
+            !q.is_empty()
+        });
+    }
+
+    let queue = buckets.entry(user_id.to_string()).or_default();
+    while let Some(&front) = queue.front() {
+        if now.saturating_duration_since(front) >= window {
+            queue.pop_front();
+        } else {
+            break;
+        }
+    }
+    if queue.len() >= max_requests {
+        return false;
+    }
+    queue.push_back(now);
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -223,7 +352,7 @@ pub async fn search_music_handler(
     Query(query): Query<SearchQuery>,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<MusicSearchResult>>, (StatusCode, Json<ErrorBody>)> {
-    let _user_id = authenticate_request(&headers, &state).await?;
+    let user_id = authenticate_request(&headers, &state).await?;
     let clean_q = query.q.trim();
     if clean_q.is_empty() || clean_q.len() > 240 {
         return Err((
@@ -234,23 +363,68 @@ pub async fn search_music_handler(
         ));
     }
 
+    {
+        let mut limits = state.music.search_rate_limits.lock().await;
+        if !check_user_rate_limit(
+            &mut limits,
+            &user_id,
+            Instant::now(),
+            MAX_SEARCHES_PER_WINDOW,
+            SEARCH_RATE_LIMIT_WINDOW,
+        ) {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(ErrorBody {
+                    error: "Muitas buscas seguidas. Aguarde alguns segundos e tente novamente."
+                        .to_string(),
+                }),
+            ));
+        }
+    }
+
+    let _search_permit = tokio::time::timeout(
+        SEARCH_PERMIT_WAIT_TIMEOUT,
+        state.music.search_semaphore.acquire(),
+    )
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorBody {
+                error: "Servidor de busca ocupado no momento. Tente novamente em instantes."
+                    .to_string(),
+            }),
+        )
+    })?
+    .map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorBody {
+                error: "Serviço de busca indisponível.".to_string(),
+            }),
+        )
+    })?;
+
+    let ytdlp_cache = ytdlp_cache_dir();
+    let _ = tokio::fs::create_dir_all(&ytdlp_cache).await;
+
     if let Some(video_id) = extract_youtube_video_id(clean_q) {
         let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
-        let output = tokio::time::timeout(
-            Duration::from_secs(12),
-            Command::new("yt-dlp")
-                .args([
-                    "--no-playlist",
-                    "--dump-single-json",
-                    "--skip-download",
-                    "--no-warnings",
-                    "--extractor-args",
-                    "youtube:player_client=android,tv_embedded,web",
-                    &watch_url,
-                ])
-                .output(),
-        )
-        .await;
+        let mut cmd = Command::new("yt-dlp");
+        cmd.kill_on_drop(true)
+            .stdin(Stdio::null())
+            .arg("--no-playlist")
+            .arg("--dump-single-json")
+            .arg("--skip-download")
+            .arg("--no-warnings")
+            .arg("--cache-dir")
+            .arg(&ytdlp_cache)
+            .arg("--extractor-args")
+            .arg("youtube:player_client=android,tv_embedded,web");
+        apply_ytdlp_runtime_args(&mut cmd);
+        cmd.arg(&watch_url);
+
+        let output = tokio::time::timeout(Duration::from_secs(12), cmd.output()).await;
 
         if let Ok(Ok(out)) = output {
             if out.status.success() {
@@ -262,11 +436,9 @@ pub async fn search_music_handler(
         }
 
         // Fast oEmbed fallback if yt-dlp metadata timed out
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(6))
-            .build()
-            .unwrap_or_default();
-        if let Ok(resp) = client
+        if let Ok(resp) = state
+            .music
+            .http
             .get(format!(
                 "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={video_id}&format=json"
             ))
@@ -306,19 +478,21 @@ pub async fn search_music_handler(
     }
 
     let search_arg = format!("ytsearch5:{clean_q}");
-    let output = tokio::time::timeout(
-        Duration::from_secs(15),
-        Command::new("yt-dlp")
-            .args([
-                "--flat-playlist",
-                "--dump-json",
-                "--skip-download",
-                "--no-warnings",
-                &search_arg,
-            ])
-            .output(),
-    )
-    .await
+    let mut search_cmd = Command::new("yt-dlp");
+    search_cmd
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .arg("--flat-playlist")
+        .arg("--dump-json")
+        .arg("--skip-download")
+        .arg("--no-warnings")
+        .arg("--cache-dir")
+        .arg(&ytdlp_cache);
+    apply_ytdlp_runtime_args(&mut search_cmd);
+    search_cmd.arg(&search_arg);
+
+    let output = tokio::time::timeout(Duration::from_secs(15), search_cmd.output())
+        .await
     .map_err(|_| {
         (
             StatusCode::GATEWAY_TIMEOUT,
@@ -368,8 +542,9 @@ fn content_type_for_ext(ext: &str) -> &'static str {
 }
 
 async fn find_cached_audio_file(video_id: &str) -> Option<CachedAudioFile> {
+    let cache_dir = music_cache_dir();
     for ext in ["m4a", "mp4", "webm", "mp3", "ogg"] {
-        let candidate = PathBuf::from(MUSIC_CACHE_DIR).join(format!("{video_id}.{ext}"));
+        let candidate = cache_dir.join(format!("{video_id}.{ext}"));
         if let Ok(meta) = tokio::fs::metadata(&candidate).await {
             if meta.len() > 4096 {
                 return Some(CachedAudioFile {
@@ -383,7 +558,8 @@ async fn find_cached_audio_file(video_id: &str) -> Option<CachedAudioFile> {
 }
 
 async fn prune_music_cache_if_needed() {
-    let Ok(mut rd) = tokio::fs::read_dir(MUSIC_CACHE_DIR).await else {
+    let cache_dir = music_cache_dir();
+    let Ok(mut rd) = tokio::fs::read_dir(&cache_dir).await else {
         return;
     };
     let mut entries: Vec<(PathBuf, SystemTime)> = Vec::new();
@@ -410,38 +586,37 @@ async fn prune_music_cache_if_needed() {
 }
 
 async fn download_audio_to_cache(video_id: &str) -> Result<CachedAudioFile, String> {
-    let _ = tokio::fs::create_dir_all(MUSIC_CACHE_DIR).await;
-    let _ = tokio::fs::create_dir_all(YTDLP_CACHE_DIR).await;
+    let cache_dir = music_cache_dir();
+    let ytdlp_cache = ytdlp_cache_dir();
+    let _ = tokio::fs::create_dir_all(&cache_dir).await;
+    let _ = tokio::fs::create_dir_all(&ytdlp_cache).await;
 
     let unique = Uuid::new_v4().simple().to_string();
     let part_prefix = format!("{video_id}.part.{unique}.");
-    let out_template = format!("{MUSIC_CACHE_DIR}/{part_prefix}%(ext)s");
+    let out_template = cache_dir.join(format!("{part_prefix}%(ext)s"));
     let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
 
     // Baixa o áudio nativo (preferindo formato 140 m4a/AAC 128kbps compatível com 100% dos navegadores)
     // Usando .output() para drenar stdout/stderr completamente e jamais gerar SIGPIPE.
-    let output = tokio::time::timeout(
-        Duration::from_secs(45),
-        Command::new("yt-dlp")
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .args([
-                "--no-playlist",
-                "--no-warnings",
-                "--no-progress",
-                "--no-check-certificates",
-                "--no-part",
-                "--cache-dir",
-                YTDLP_CACHE_DIR,
-                "-f",
-                "140/bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio[ext=webm]/bestaudio/best",
-                "-o",
-                &out_template,
-                &watch_url,
-            ])
-            .output(),
-    )
-    .await
+    let mut dl_cmd = Command::new("yt-dlp");
+    dl_cmd
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .arg("--no-playlist")
+        .arg("--no-warnings")
+        .arg("--no-progress")
+        .arg("--no-part")
+        .arg("--cache-dir")
+        .arg(&ytdlp_cache)
+        .arg("-f")
+        .arg("140/bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio[ext=webm]/bestaudio/best")
+        .arg("-o")
+        .arg(&out_template);
+    apply_ytdlp_runtime_args(&mut dl_cmd);
+    dl_cmd.arg(&watch_url);
+
+    let output = tokio::time::timeout(Duration::from_secs(45), dl_cmd.output())
+        .await
     .map_err(|_| "Timeout ao baixar áudio do YouTube (45s).".to_string())?
     .map_err(|err| format!("Falha ao executar yt-dlp: {err}"))?;
 
@@ -451,7 +626,7 @@ async fn download_audio_to_cache(video_id: &str) -> Result<CachedAudioFile, Stri
     }
 
     // Localiza o arquivo temporário baixado e renomeia atomicamente para o cache final
-    let mut rd = tokio::fs::read_dir(MUSIC_CACHE_DIR)
+    let mut rd = tokio::fs::read_dir(&cache_dir)
         .await
         .map_err(|err| format!("Falha ao ler diretório de cache: {err}"))?;
     let mut downloaded_path: Option<PathBuf> = None;
@@ -478,7 +653,7 @@ async fn download_audio_to_cache(video_id: &str) -> Result<CachedAudioFile, Stri
         .and_then(|s| s.to_str())
         .unwrap_or("m4a")
         .to_ascii_lowercase();
-    let final_path = PathBuf::from(MUSIC_CACHE_DIR).join(format!("{video_id}.{ext}"));
+    let final_path = cache_dir.join(format!("{video_id}.{ext}"));
     tokio::fs::rename(&tmp_path, &final_path)
         .await
         .map_err(|err| format!("Falha ao finalizar arquivo em cache: {err}"))?;
@@ -583,7 +758,7 @@ pub async fn prepare_music_handler(
     Query(query): Query<PrepareQuery>,
     State(state): State<AppState>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    let _user_id = authenticate_request(&headers, &state).await?;
+    let user_id = authenticate_request(&headers, &state).await?;
     if !is_valid_video_id(&video_id) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -591,6 +766,25 @@ pub async fn prepare_music_handler(
                 error: "video_id inválido.".to_string(),
             }),
         ));
+    }
+
+    {
+        let mut limits = state.music.prepare_rate_limits.lock().await;
+        if !check_user_rate_limit(
+            &mut limits,
+            &user_id,
+            Instant::now(),
+            MAX_PREPARES_PER_WINDOW,
+            PREPARE_RATE_LIMIT_WINDOW,
+        ) {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(ErrorBody {
+                    error: "Muitas requisições de preparo de áudio. Aguarde alguns segundos."
+                        .to_string(),
+                }),
+            ));
+        }
     }
 
     let should_wait = matches!(
@@ -787,5 +981,57 @@ mod tests {
             Some("dQw4w9WgXcQ".to_string())
         );
         assert_eq!(extract_youtube_video_id("hungria provavelmente"), None);
+    }
+
+    #[test]
+    fn enforces_per_user_music_rate_limit_and_recovers() {
+        let mut buckets = HashMap::new();
+        let t0 = Instant::now();
+        let window = Duration::from_secs(10);
+
+        for _ in 0..3 {
+            assert!(check_user_rate_limit(&mut buckets, "user-a", t0, 3, window));
+        }
+        assert!(!check_user_rate_limit(&mut buckets, "user-a", t0, 3, window));
+        assert!(check_user_rate_limit(&mut buckets, "user-b", t0, 3, window));
+
+        let after = t0 + window + Duration::from_millis(10);
+        assert!(check_user_rate_limit(&mut buckets, "user-a", after, 3, window));
+    }
+
+    #[test]
+    fn builds_ytdlp_extra_args_for_pot_proxy_js_and_cookies() {
+        let missing_cfg = YtdlpRuntimeConfig {
+            pot_provider_url: Some("http://127.0.0.1:4416".to_string()),
+            cookies_file: Some("/nonexistent/path/cookies.txt".to_string()),
+            proxy_url: Some("socks5://127.0.0.1:9050".to_string()),
+            js_runtimes: Some("deno".to_string()),
+        };
+        let args = missing_cfg.extra_args();
+        assert_eq!(
+            args,
+            vec![
+                "--extractor-args",
+                "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416",
+                "--js-runtimes",
+                "deno",
+                "--proxy",
+                "socks5://127.0.0.1:9050",
+            ]
+        );
+
+        let temp_cookies = std::env::temp_dir().join(format!(
+            "cafofo-test-cookies-{}.txt",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::write(&temp_cookies, "# Netscape HTTP Cookie File\n").expect("write temp cookies");
+        let with_cookies = YtdlpRuntimeConfig {
+            cookies_file: Some(temp_cookies.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let cookie_args = with_cookies.extra_args();
+        let _ = std::fs::remove_file(&temp_cookies);
+        assert_eq!(cookie_args.len(), 2);
+        assert_eq!(cookie_args[0], "--cookies");
     }
 }

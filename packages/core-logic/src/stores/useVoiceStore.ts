@@ -9,6 +9,7 @@ import {
   SignalingClient,
   type ConnectionStatus,
 } from "../ws/SignalingClient";
+import { isTrustedSupabaseMediaUrl } from "../services/profileService";
 import { getSupabaseClientOrThrow, useAuthStore } from "./useAuthStore";
 import {
   onVoicePresenceUpdate,
@@ -79,12 +80,101 @@ function resolveLiveKitUrl(issuedUrl: string, signalingUrl: string): string {
 
 const AUDIO_PREFS_STORAGE_KEY = "cafofo:audio-prefs:v1";
 
+export type NoiseSuppressionMode = "native_rnnoise" | "webrtc_aec" | "off";
+export type ScreenSharePresetId =
+  | "720p30"
+  | "720p60"
+  | "1080p30"
+  | "1080p60"
+  | "1440p60";
+export type ScreenAudioMode = "include_pid" | "exclude_self" | "none";
+
+export interface ScreenSharePresetSpec {
+  id: ScreenSharePresetId;
+  label: string;
+  width: number;
+  height: number;
+  fps: 30 | 60;
+  maxBitrate: number;
+  contentHint: "motion" | "detail";
+}
+
+export const SCREEN_SHARE_PRESETS: Record<
+  ScreenSharePresetId,
+  ScreenSharePresetSpec
+> = {
+  "720p30": {
+    id: "720p30",
+    label: "720p 30 FPS",
+    width: 1280,
+    height: 720,
+    fps: 30,
+    maxBitrate: 2_500_000,
+    contentHint: "detail",
+  },
+  "720p60": {
+    id: "720p60",
+    label: "720p 60 FPS",
+    width: 1280,
+    height: 720,
+    fps: 60,
+    maxBitrate: 4_000_000,
+    contentHint: "motion",
+  },
+  "1080p30": {
+    id: "1080p30",
+    label: "1080p 30 FPS",
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    maxBitrate: 4_000_000,
+    contentHint: "detail",
+  },
+  "1080p60": {
+    id: "1080p60",
+    label: "1080p 60 FPS",
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    maxBitrate: 6_500_000,
+    contentHint: "motion",
+  },
+  "1440p60": {
+    id: "1440p60",
+    label: "1440p 60 FPS",
+    width: 2560,
+    height: 1440,
+    fps: 60,
+    maxBitrate: 10_000_000,
+    contentHint: "motion",
+  },
+};
+
 interface PersistedAudioPrefs {
   userVolumes: Record<string, number>;
   screenVolumes: Record<string, number>;
   selectedMicDeviceId: string | null;
   selectedMicLabel: string | null;
+  selectedOutputDeviceId: string | null;
   rnnoiseEnabled: boolean;
+  noiseSuppressionMode: NoiseSuppressionMode;
+  vadGateThreshold: number;
+  inputGain: number;
+  screenSharePreset: ScreenSharePresetId;
+}
+
+function isValidNoiseMode(value: unknown): value is NoiseSuppressionMode {
+  return value === "native_rnnoise" || value === "webrtc_aec" || value === "off";
+}
+
+function isValidScreenPreset(value: unknown): value is ScreenSharePresetId {
+  return (
+    value === "720p30" ||
+    value === "720p60" ||
+    value === "1080p30" ||
+    value === "1080p60" ||
+    value === "1440p60"
+  );
 }
 
 function loadAudioPrefs(): PersistedAudioPrefs {
@@ -93,7 +183,12 @@ function loadAudioPrefs(): PersistedAudioPrefs {
     screenVolumes: {},
     selectedMicDeviceId: null,
     selectedMicLabel: null,
+    selectedOutputDeviceId: null,
     rnnoiseEnabled: true,
+    noiseSuppressionMode: "native_rnnoise",
+    vadGateThreshold: 0.35,
+    inputGain: 1.0,
+    screenSharePreset: "1080p60",
   };
   if (typeof localStorage === "undefined") {
     return defaults;
@@ -102,6 +197,24 @@ function loadAudioPrefs(): PersistedAudioPrefs {
     const raw = localStorage.getItem(AUDIO_PREFS_STORAGE_KEY);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<PersistedAudioPrefs>;
+    const legacyRnnoise =
+      typeof parsed.rnnoiseEnabled === "boolean" ? parsed.rnnoiseEnabled : true;
+    const noiseSuppressionMode: NoiseSuppressionMode = isValidNoiseMode(
+      parsed.noiseSuppressionMode,
+    )
+      ? parsed.noiseSuppressionMode
+      : legacyRnnoise
+        ? "native_rnnoise"
+        : "off";
+    const vadGateThreshold =
+      typeof parsed.vadGateThreshold === "number" &&
+      Number.isFinite(parsed.vadGateThreshold)
+        ? Math.max(0, Math.min(0.95, parsed.vadGateThreshold))
+        : defaults.vadGateThreshold;
+    const inputGain =
+      typeof parsed.inputGain === "number" && Number.isFinite(parsed.inputGain)
+        ? Math.max(0, Math.min(2, parsed.inputGain))
+        : defaults.inputGain;
     return {
       userVolumes: parsed.userVolumes ?? {},
       screenVolumes: parsed.screenVolumes ?? {},
@@ -115,10 +228,18 @@ function loadAudioPrefs(): PersistedAudioPrefs {
         parsed.selectedMicLabel.trim().length > 0
           ? parsed.selectedMicLabel
           : null,
-      rnnoiseEnabled:
-        typeof parsed.rnnoiseEnabled === "boolean"
-          ? parsed.rnnoiseEnabled
-          : true,
+      selectedOutputDeviceId:
+        typeof parsed.selectedOutputDeviceId === "string" &&
+        parsed.selectedOutputDeviceId.trim().length > 0
+          ? parsed.selectedOutputDeviceId
+          : null,
+      rnnoiseEnabled: noiseSuppressionMode !== "off",
+      noiseSuppressionMode,
+      vadGateThreshold,
+      inputGain,
+      screenSharePreset: isValidScreenPreset(parsed.screenSharePreset)
+        ? parsed.screenSharePreset
+        : defaults.screenSharePreset,
     };
   } catch {
     return defaults;
@@ -146,7 +267,11 @@ export interface VoiceTransportAdapter {
     roomName?: string;
     micDeviceId?: string | null;
     micDeviceLabel?: string | null;
+    outputDeviceId?: string | null;
     rnnoiseEnabled?: boolean;
+    noiseSuppressionMode?: NoiseSuppressionMode;
+    vadGateThreshold?: number;
+    inputGain?: number;
   }) => Promise<void>;
   leaveVoiceRoom: () => Promise<void>;
   isConnectedToRoom?: (roomName: string) => boolean;
@@ -155,11 +280,18 @@ export interface VoiceTransportAdapter {
     deviceId: string | null;
     label?: string | null;
     rnnoiseEnabled?: boolean;
+    noiseSuppressionMode?: NoiseSuppressionMode;
+    vadGateThreshold?: number;
+    inputGain?: number;
   }) => Promise<void>;
+  setOutputDevice?: (deviceId: string | null) => Promise<void>;
   setVoiceControls: (params: {
     muted?: boolean;
     deafened?: boolean;
     rnnoiseEnabled?: boolean;
+    noiseSuppressionMode?: NoiseSuppressionMode;
+    vadGateThreshold?: number;
+    inputGain?: number;
   }) => Promise<void>;
   setPushToTalkKey: (vkCode: number | null) => Promise<void>;
   startWindowShare: (params: {
@@ -167,6 +299,12 @@ export interface VoiceTransportAdapter {
     pid: number;
     targetFps?: number;
     shareAudio?: boolean;
+    preset?: ScreenSharePresetId;
+    audioMode?: ScreenAudioMode;
+  }) => Promise<void>;
+  switchWindowShareAudio?: (params: {
+    audioMode: ScreenAudioMode;
+    pid?: number | null;
   }) => Promise<void>;
   stopWindowShare: () => Promise<void>;
   playEntrySound: (url: string, volume: number) => Promise<void>;
@@ -193,15 +331,27 @@ interface VoiceState {
   isJoining: boolean;
   activeVoiceChannelId: string | null;
   activeVoiceChannelName: string | null;
+  activeVoiceServerId: string | null;
   peers: Record<string, PeerState>;
   muted: boolean;
   deafened: boolean;
   speaking: boolean;
   rnnoiseEnabled: boolean;
+  noiseSuppressionMode: NoiseSuppressionMode;
+  vadGateThreshold: number;
+  inputGain: number;
   pttKey: number | null;
   selectedMicDeviceId: string | null;
   selectedMicLabel: string | null;
-  sharingWindow: { hwnd: number; pid: number; title: string } | null;
+  selectedOutputDeviceId: string | null;
+  screenSharePreset: ScreenSharePresetId;
+  sharingWindow: {
+    hwnd: number;
+    pid: number;
+    title: string;
+    preset?: ScreenSharePresetId;
+    audioMode?: ScreenAudioMode;
+  } | null;
   livekitUrl: string | null;
   userVolumes: Record<string, number>;
   screenVolumes: Record<string, number>;
@@ -223,10 +373,15 @@ interface VoiceState {
   toggleMute: () => Promise<void>;
   toggleDeafen: () => Promise<void>;
   toggleRnnoise: () => Promise<void>;
+  setNoiseSuppressionMode: (mode: NoiseSuppressionMode) => Promise<void>;
+  setVadGateThreshold: (threshold: number) => Promise<void>;
+  setInputGain: (gain: number) => Promise<void>;
   setSelectedMicDeviceId: (
     deviceId: string | null,
     label?: string | null,
   ) => Promise<void>;
+  setSelectedOutputDeviceId: (deviceId: string | null) => Promise<void>;
+  setScreenSharePreset: (preset: ScreenSharePresetId) => void;
   setPushToTalkKey: (vkCode: number | null) => Promise<void>;
   startWindowShare: (params: {
     hwnd: number;
@@ -234,6 +389,13 @@ interface VoiceState {
     title: string;
     targetFps?: number;
     shareAudio?: boolean;
+    preset?: ScreenSharePresetId;
+    audioMode?: ScreenAudioMode;
+  }) => Promise<void>;
+  switchWindowShareAudio: (params: {
+    audioMode: ScreenAudioMode;
+    pid?: number | null;
+    title?: string;
   }) => Promise<void>;
   stopWindowShare: () => Promise<void>;
   syncGamePresence: (presence: GamePresenceUpdate | null) => void;
@@ -262,14 +424,24 @@ function persistVoiceAudioPrefs(state: {
   screenVolumes: Record<string, number>;
   selectedMicDeviceId: string | null;
   selectedMicLabel: string | null;
+  selectedOutputDeviceId: string | null;
   rnnoiseEnabled: boolean;
+  noiseSuppressionMode: NoiseSuppressionMode;
+  vadGateThreshold: number;
+  inputGain: number;
+  screenSharePreset: ScreenSharePresetId;
 }): void {
   saveAudioPrefs({
     userVolumes: state.userVolumes,
     screenVolumes: state.screenVolumes,
     selectedMicDeviceId: state.selectedMicDeviceId,
     selectedMicLabel: state.selectedMicLabel,
+    selectedOutputDeviceId: state.selectedOutputDeviceId,
     rnnoiseEnabled: state.rnnoiseEnabled,
+    noiseSuppressionMode: state.noiseSuppressionMode,
+    vadGateThreshold: state.vadGateThreshold,
+    inputGain: state.inputGain,
+    screenSharePreset: state.screenSharePreset,
   });
 }
 
@@ -296,7 +468,12 @@ async function playFriendEntrySound(
       .eq("id", friendUserId)
       .maybeSingle();
 
-    if (!data?.entry_sound_url) return;
+    if (
+      !data?.entry_sound_url ||
+      !isTrustedSupabaseMediaUrl(data.entry_sound_url, ["entrance-sounds"])
+    ) {
+      return;
+    }
     const baseVolume = Number(data.entry_sound_volume ?? 0.75);
     const effective = Math.max(0, Math.min(2, baseVolume * (userVolumePercent / 100)));
     await transport.playEntrySound(data.entry_sound_url, effective);
@@ -314,14 +491,20 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
   isJoining: false,
   activeVoiceChannelId: null,
   activeVoiceChannelName: null,
+  activeVoiceServerId: null,
   peers: {},
   muted: false,
   deafened: false,
   speaking: false,
   rnnoiseEnabled: initialPrefs.rnnoiseEnabled,
+  noiseSuppressionMode: initialPrefs.noiseSuppressionMode,
+  vadGateThreshold: initialPrefs.vadGateThreshold,
+  inputGain: initialPrefs.inputGain,
   pttKey: null,
   selectedMicDeviceId: initialPrefs.selectedMicDeviceId,
   selectedMicLabel: initialPrefs.selectedMicLabel,
+  selectedOutputDeviceId: initialPrefs.selectedOutputDeviceId,
+  screenSharePreset: initialPrefs.screenSharePreset,
   sharingWindow: null,
   livekitUrl: null,
   userVolumes: initialPrefs.userVolumes,
@@ -430,9 +613,20 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
           }
         }
 
+        // Resolve which server owns this voice channel (null for 1:1 DM calls)
+        let resolvedVoiceServerId: string | null = null;
+        const channelsByServerMap = useServerStore.getState().channelsByServer;
+        for (const [srvId, chList] of Object.entries(channelsByServerMap)) {
+          if (chList.some((c) => c.id === channelId)) {
+            resolvedVoiceServerId = srvId;
+            break;
+          }
+        }
+
         set({
           activeVoiceChannelId: channelId,
           activeVoiceChannelName: channelName,
+          activeVoiceServerId: resolvedVoiceServerId,
           peers: initialPeers,
           error: null,
         });
@@ -470,29 +664,33 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
                 }
               : null,
             userId,
+            s.activeVoiceServerId,
           );
         };
 
         // Broadcast immediately via Supabase Realtime Channel without waiting for signaling WS
         pushLocalPresenceVoice();
 
+        let hasConnectedSignaling = false;
+        let consecutiveSignalingFailures = 0;
+
         client.on("statusChange", (status) => {
           if (joinController.signal.aborted) return;
-          set((prev) => ({
-            connectionStatus: status,
-            error: status === "connected" || status === "reconnecting" ? null : prev.error,
-          }));
           if (status === "connected") {
+            hasConnectedSignaling = true;
+            consecutiveSignalingFailures = 0;
             const latestToken =
               useAuthStore.getState().session?.access_token ?? accessToken;
             client.setAccessToken(latestToken);
-            client.joinRoom({
-              room_id: channelId,
-              user_id: userId,
-              display_name: displayName,
-              access_token: latestToken,
-            });
           }
+          set((prev) => ({
+            connectionStatus: status,
+            error:
+              status === "connected" ||
+              (status === "reconnecting" && hasConnectedSignaling && consecutiveSignalingFailures < 2)
+                ? null
+                : prev.error,
+          }));
         });
 
         client.on("roomJoined", (snapshot) => {
@@ -653,7 +851,11 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
                   roomName: targetRoomName,
                   micDeviceId: get().selectedMicDeviceId,
                   micDeviceLabel: get().selectedMicLabel,
+                  outputDeviceId: get().selectedOutputDeviceId,
                   rnnoiseEnabled: get().rnnoiseEnabled,
+                  noiseSuppressionMode: get().noiseSuppressionMode,
+                  vadGateThreshold: get().vadGateThreshold,
+                  inputGain: get().inputGain,
                 });
                 if (joinController.signal.aborted) {
                   await transport.leaveVoiceRoom().catch(() => {});
@@ -663,7 +865,15 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
                   muted: get().muted,
                   deafened: get().deafened,
                   rnnoiseEnabled: get().rnnoiseEnabled,
+                  noiseSuppressionMode: get().noiseSuppressionMode,
+                  vadGateThreshold: get().vadGateThreshold,
+                  inputGain: get().inputGain,
                 });
+                if (get().selectedOutputDeviceId) {
+                  await transport
+                    .setOutputDevice?.(get().selectedOutputDeviceId)
+                    .catch(() => {});
+                }
                 transport.setPlaybackVolumes?.({
                   deafened: get().deafened,
                   userVolumes: get().userVolumes,
@@ -834,15 +1044,41 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
 
         client.on("error", (err) => {
           if (joinController.signal.aborted) return;
-          // Suppress transient/recoverable signaling transport notices during auto-reconnect
-          if (err.recoverable && get().connectionStatus === "reconnecting") {
-            return;
-          }
           if (!err.recoverable) {
             set({ error: `${err.code}: ${err.message}` });
+            return;
+          }
+          consecutiveSignalingFailures += 1;
+          // If signaling never connected (or dropped repeatedly while LiveKit is not active),
+          // tell the user clearly WHY voice/mic/music are unreachable instead of a silent amber dot.
+          const livekitUp =
+            get().transport?.isConnectedToRoom?.(channelId) ?? false;
+          if (!livekitUp && (!hasConnectedSignaling || consecutiveSignalingFailures >= 2)) {
+            let hostLabel = get().signalingUrl;
+            let isLocalHost = false;
+            try {
+              const parsed = new URL(get().signalingUrl);
+              hostLabel = parsed.host;
+              isLocalHost =
+                isLocalDesktopHost(parsed.hostname) ||
+                isPrivateLanIpv4(parsed.hostname);
+            } catch {
+              // keep raw URL
+            }
+            set({
+              error: isLocalHost
+                ? `Servidor local (${hostLabel}) offline — rode "pnpm dev:all" para iniciar LiveKit + servidor.`
+                : `Servidor de voz (${hostLabel}) indisponível — tentando reconectar...`,
+            });
           }
         });
 
+        client.joinRoom({
+          room_id: channelId,
+          user_id: userId,
+          display_name: displayName,
+          access_token: accessToken,
+        });
         set({ signalingClient: client });
         client.connect();
       } finally {
@@ -902,6 +1138,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
       connectionStatus: "disconnected",
       activeVoiceChannelId: null,
       activeVoiceChannelName: null,
+      activeVoiceServerId: null,
       peers: {},
       speaking: false,
       sharingWindow: null,
@@ -989,16 +1226,33 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
   },
 
   toggleRnnoise: async () => {
-    const next = !get().rnnoiseEnabled;
-    set({ rnnoiseEnabled: next });
+    const nextMode: NoiseSuppressionMode =
+      get().noiseSuppressionMode === "off" ? "native_rnnoise" : "off";
+    await get().setNoiseSuppressionMode(nextMode);
+  },
+
+  setNoiseSuppressionMode: async (mode) => {
+    const nextEnabled = mode !== "off";
+    set({ noiseSuppressionMode: mode, rnnoiseEnabled: nextEnabled });
+    const s = get();
     persistVoiceAudioPrefs({
-      userVolumes: get().userVolumes,
-      screenVolumes: get().screenVolumes,
-      selectedMicDeviceId: get().selectedMicDeviceId,
-      selectedMicLabel: get().selectedMicLabel,
-      rnnoiseEnabled: next,
+      userVolumes: s.userVolumes,
+      screenVolumes: s.screenVolumes,
+      selectedMicDeviceId: s.selectedMicDeviceId,
+      selectedMicLabel: s.selectedMicLabel,
+      selectedOutputDeviceId: s.selectedOutputDeviceId,
+      rnnoiseEnabled: nextEnabled,
+      noiseSuppressionMode: mode,
+      vadGateThreshold: s.vadGateThreshold,
+      inputGain: s.inputGain,
+      screenSharePreset: s.screenSharePreset,
     });
-    await get().transport?.setVoiceControls({ rnnoiseEnabled: next });
+    await get().transport?.setVoiceControls({
+      rnnoiseEnabled: nextEnabled,
+      noiseSuppressionMode: mode,
+      vadGateThreshold: s.vadGateThreshold,
+      inputGain: s.inputGain,
+    });
 
     const { signalingClient, activeVoiceChannelId, muted, deafened, speaking } =
       get();
@@ -1010,9 +1264,47 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
         muted,
         deafened,
         speaking,
-        noise_suppression: next,
+        noise_suppression: nextEnabled,
       });
     }
+  },
+
+  setVadGateThreshold: async (threshold) => {
+    const clamped = Math.max(0, Math.min(0.95, Math.round(threshold * 100) / 100));
+    set({ vadGateThreshold: clamped });
+    const s = get();
+    persistVoiceAudioPrefs({
+      userVolumes: s.userVolumes,
+      screenVolumes: s.screenVolumes,
+      selectedMicDeviceId: s.selectedMicDeviceId,
+      selectedMicLabel: s.selectedMicLabel,
+      selectedOutputDeviceId: s.selectedOutputDeviceId,
+      rnnoiseEnabled: s.rnnoiseEnabled,
+      noiseSuppressionMode: s.noiseSuppressionMode,
+      vadGateThreshold: clamped,
+      inputGain: s.inputGain,
+      screenSharePreset: s.screenSharePreset,
+    });
+    await get().transport?.setVoiceControls({ vadGateThreshold: clamped });
+  },
+
+  setInputGain: async (gain) => {
+    const clamped = Math.max(0, Math.min(2, Math.round(gain * 100) / 100));
+    set({ inputGain: clamped });
+    const s = get();
+    persistVoiceAudioPrefs({
+      userVolumes: s.userVolumes,
+      screenVolumes: s.screenVolumes,
+      selectedMicDeviceId: s.selectedMicDeviceId,
+      selectedMicLabel: s.selectedMicLabel,
+      selectedOutputDeviceId: s.selectedOutputDeviceId,
+      rnnoiseEnabled: s.rnnoiseEnabled,
+      noiseSuppressionMode: s.noiseSuppressionMode,
+      vadGateThreshold: s.vadGateThreshold,
+      inputGain: clamped,
+      screenSharePreset: s.screenSharePreset,
+    });
+    await get().transport?.setVoiceControls({ inputGain: clamped });
   },
 
   setSelectedMicDeviceId: async (deviceId, label) => {
@@ -1023,12 +1315,18 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
       selectedMicDeviceId: cleanId,
       selectedMicLabel: cleanLabel,
     });
+    const s = get();
     persistVoiceAudioPrefs({
-      userVolumes: get().userVolumes,
-      screenVolumes: get().screenVolumes,
+      userVolumes: s.userVolumes,
+      screenVolumes: s.screenVolumes,
       selectedMicDeviceId: cleanId,
       selectedMicLabel: cleanLabel,
-      rnnoiseEnabled: get().rnnoiseEnabled,
+      selectedOutputDeviceId: s.selectedOutputDeviceId,
+      rnnoiseEnabled: s.rnnoiseEnabled,
+      noiseSuppressionMode: s.noiseSuppressionMode,
+      vadGateThreshold: s.vadGateThreshold,
+      inputGain: s.inputGain,
+      screenSharePreset: s.screenSharePreset,
     });
 
     if (get().activeVoiceChannelId) {
@@ -1036,10 +1334,49 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
         .transport?.setMicDevice?.({
           deviceId: cleanId,
           label: cleanLabel,
-          rnnoiseEnabled: get().rnnoiseEnabled,
+          rnnoiseEnabled: s.rnnoiseEnabled,
+          noiseSuppressionMode: s.noiseSuppressionMode,
+          vadGateThreshold: s.vadGateThreshold,
+          inputGain: s.inputGain,
         })
         .catch(() => {});
     }
+  },
+
+  setSelectedOutputDeviceId: async (deviceId) => {
+    const cleanId = deviceId && deviceId.trim().length > 0 ? deviceId : null;
+    set({ selectedOutputDeviceId: cleanId });
+    const s = get();
+    persistVoiceAudioPrefs({
+      userVolumes: s.userVolumes,
+      screenVolumes: s.screenVolumes,
+      selectedMicDeviceId: s.selectedMicDeviceId,
+      selectedMicLabel: s.selectedMicLabel,
+      selectedOutputDeviceId: cleanId,
+      rnnoiseEnabled: s.rnnoiseEnabled,
+      noiseSuppressionMode: s.noiseSuppressionMode,
+      vadGateThreshold: s.vadGateThreshold,
+      inputGain: s.inputGain,
+      screenSharePreset: s.screenSharePreset,
+    });
+    await get().transport?.setOutputDevice?.(cleanId).catch(() => {});
+  },
+
+  setScreenSharePreset: (preset) => {
+    set({ screenSharePreset: preset });
+    const s = get();
+    persistVoiceAudioPrefs({
+      userVolumes: s.userVolumes,
+      screenVolumes: s.screenVolumes,
+      selectedMicDeviceId: s.selectedMicDeviceId,
+      selectedMicLabel: s.selectedMicLabel,
+      selectedOutputDeviceId: s.selectedOutputDeviceId,
+      rnnoiseEnabled: s.rnnoiseEnabled,
+      noiseSuppressionMode: s.noiseSuppressionMode,
+      vadGateThreshold: s.vadGateThreshold,
+      inputGain: s.inputGain,
+      screenSharePreset: preset,
+    });
   },
 
   setPushToTalkKey: async (vkCode) => {
@@ -1047,8 +1384,17 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
     await get().transport?.setPushToTalkKey(vkCode);
   },
 
-  startWindowShare: async ({ hwnd, pid, title, targetFps = 60, shareAudio = true }) => {
-    const { transport, signalingClient, activeVoiceChannelId } = get();
+  startWindowShare: async ({
+    hwnd,
+    pid,
+    title,
+    targetFps,
+    shareAudio = true,
+    preset,
+    audioMode,
+  }) => {
+    const { transport, signalingClient, activeVoiceChannelId, screenSharePreset } =
+      get();
     const auth = useAuthStore.getState();
     const userId = auth.user?.id;
     const displayName =
@@ -1057,8 +1403,22 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
       throw new Error("Entre em uma sala de voz para compartilhar uma janela.");
     }
 
+    const resolvedPreset = preset ?? screenSharePreset ?? "1080p60";
+    const spec = SCREEN_SHARE_PRESETS[resolvedPreset];
+    const effectiveFps = targetFps ?? spec.fps;
+    const effectiveAudioMode: ScreenAudioMode =
+      audioMode ?? (shareAudio ? (pid > 0 ? "include_pid" : "exclude_self") : "none");
+    const effectiveHasAudio = effectiveAudioMode !== "none";
+
     if (transport) {
-      await transport.startWindowShare({ hwnd, pid, targetFps, shareAudio });
+      await transport.startWindowShare({
+        hwnd,
+        pid,
+        targetFps: effectiveFps,
+        shareAudio: effectiveHasAudio,
+        preset: resolvedPreset,
+        audioMode: effectiveAudioMode,
+      });
     }
 
     const streamId = `win-${hwnd}`;
@@ -1067,16 +1427,22 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
       user_id: userId,
       stream_id: streamId,
       source_title: title,
-      width: 1920,
-      height: 1080,
-      fps: targetFps,
-      has_audio: shareAudio,
+      width: spec.width,
+      height: spec.height,
+      fps: effectiveFps,
+      has_audio: effectiveHasAudio,
     };
 
     set((prev) => {
       const selfPeer = prev.peers[userId];
       return {
-        sharingWindow: { hwnd, pid, title },
+        sharingWindow: {
+          hwnd,
+          pid,
+          title,
+          preset: resolvedPreset,
+          audioMode: effectiveAudioMode,
+        },
         peers: selfPeer
           ? {
               ...prev.peers,
@@ -1100,6 +1466,57 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
       },
       userId,
     );
+  },
+
+  switchWindowShareAudio: async ({ audioMode, pid, title }) => {
+    const { transport, sharingWindow, signalingClient, activeVoiceChannelId } =
+      get();
+    if (!sharingWindow || !transport?.switchWindowShareAudio) return;
+
+    await transport.switchWindowShareAudio({
+      audioMode,
+      pid: pid ?? null,
+    });
+
+    const userId = useAuthStore.getState().user?.id;
+    const nextTitle = title ?? sharingWindow.title;
+    const nextPid = pid ?? sharingWindow.pid;
+    const hasAudio = audioMode !== "none";
+
+    set((prev) => {
+      const selfPeer = userId ? prev.peers[userId] : undefined;
+      const updatedShare = selfPeer?.screen_sharing
+        ? {
+            ...selfPeer.screen_sharing,
+            source_title: nextTitle,
+            has_audio: hasAudio,
+          }
+        : null;
+      return {
+        sharingWindow: prev.sharingWindow
+          ? {
+              ...prev.sharingWindow,
+              pid: nextPid,
+              title: nextTitle,
+              audioMode,
+            }
+          : null,
+        peers:
+          userId && selfPeer
+            ? {
+                ...prev.peers,
+                [userId]: { ...selfPeer, screen_sharing: updatedShare },
+              }
+            : prev.peers,
+      };
+    });
+
+    if (userId && activeVoiceChannelId && signalingClient) {
+      const latestShare = get().peers[userId]?.screen_sharing;
+      if (latestShare) {
+        signalingClient.notifyScreenShareStarted(latestShare);
+      }
+    }
   },
 
   stopWindowShare: async () => {
@@ -1278,7 +1695,12 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
         screenVolumes: prev.screenVolumes,
         selectedMicDeviceId: prev.selectedMicDeviceId,
         selectedMicLabel: prev.selectedMicLabel,
+        selectedOutputDeviceId: prev.selectedOutputDeviceId,
         rnnoiseEnabled: prev.rnnoiseEnabled,
+        noiseSuppressionMode: prev.noiseSuppressionMode,
+        vadGateThreshold: prev.vadGateThreshold,
+        inputGain: prev.inputGain,
+        screenSharePreset: prev.screenSharePreset,
       });
       prev.transport?.setPlaybackVolumes?.({
         deafened: prev.deafened,
@@ -1298,7 +1720,12 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
         screenVolumes,
         selectedMicDeviceId: prev.selectedMicDeviceId,
         selectedMicLabel: prev.selectedMicLabel,
+        selectedOutputDeviceId: prev.selectedOutputDeviceId,
         rnnoiseEnabled: prev.rnnoiseEnabled,
+        noiseSuppressionMode: prev.noiseSuppressionMode,
+        vadGateThreshold: prev.vadGateThreshold,
+        inputGain: prev.inputGain,
+        screenSharePreset: prev.screenSharePreset,
       });
       prev.transport?.setPlaybackVolumes?.({
         deafened: prev.deafened,

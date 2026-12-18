@@ -1,5 +1,9 @@
 import { useSyncExternalStore } from "react";
 import type { VoiceSoundCallbacks } from "@cafofo/core-logic";
+import {
+  getSharedAudioContext,
+  scheduleIdleSuspendIfUnused,
+} from "./sharedAudioContext";
 
 const SYSTEM_SOUND_VOLUME_KEY = "cafofo:system-sound-volume:v1";
 const DEFAULT_SYSTEM_SOUND_VOLUME = 75;
@@ -66,47 +70,25 @@ export function useSystemSoundVolume(): [number, (next: number) => void] {
   return [vol, setSystemSoundVolume];
 }
 
-let sharedAudioCtx: AudioContext | null = null;
-let audioUnlockBound = false;
-
-function getAudioContext(): AudioContext | null {
-  if (typeof window === "undefined") return null;
-  const Ctx =
-    window.AudioContext ||
-    (window as Window & { webkitAudioContext?: typeof AudioContext })
-      .webkitAudioContext;
-  if (!Ctx) return null;
-  if (!sharedAudioCtx || sharedAudioCtx.state === "closed") {
-    sharedAudioCtx = new Ctx();
-  }
-  if (!audioUnlockBound) {
-    audioUnlockBound = true;
-    const unlock = () => {
-      if (sharedAudioCtx && sharedAudioCtx.state === "suspended") {
-        void sharedAudioCtx.resume().catch(() => {});
-      }
-    };
-    window.addEventListener("pointerdown", unlock, { passive: true });
-    window.addEventListener("keydown", unlock, { passive: true });
-  }
-  return sharedAudioCtx;
-}
-
 function runWithAudioContext(fn: (ctx: AudioContext) => void): void {
-  const ctx = getAudioContext();
+  const ctx = getSharedAudioContext();
   if (!ctx) return;
+  const invoke = () => {
+    fn(ctx);
+    scheduleIdleSuspendIfUnused(4_000);
+  };
   if (ctx.state === "suspended") {
     void ctx
       .resume()
       .then(() => {
         if (ctx.state === "running") {
-          fn(ctx);
+          invoke();
         }
       })
       .catch(() => {});
     return;
   }
-  fn(ctx);
+  invoke();
 }
 
 function scheduleCyberTone(params: {

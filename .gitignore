@@ -14,6 +14,9 @@ apps/desktop/.env
 apps/desktop/.env.local
 apps/desktop/.env.*.local
 apps/desktop/.env.production
+infra/oci/.env
+infra/oci/livekit.yaml
+infra/oci/secrets/
 
 # Local Tooling & Design Refs
 .tools/

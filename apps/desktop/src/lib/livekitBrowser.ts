@@ -1,14 +1,18 @@
 import { useSyncExternalStore } from "react";
 import {
+  SCREEN_SHARE_PRESETS,
   useVoiceStore,
+  type NoiseSuppressionMode,
+  type ScreenAudioMode,
+  type ScreenSharePresetId,
   type VoiceTransportAdapter,
 } from "@cafofo/core-logic";
 import {
   AudioPresets,
+  ConnectionQuality,
   ConnectionState,
   createLocalAudioTrack,
   LocalAudioTrack,
-  LocalTrack,
   LocalVideoTrack,
   RemoteAudioTrack,
   RemoteParticipant,
@@ -20,7 +24,42 @@ import {
   Track,
   VideoQuality,
 } from "livekit-client";
-import { preloadWebRnnoise } from "./webRnnoiseProcessor";
+import {
+  openNativeAudioBridgeStream,
+  type NativeAudioStreamHandle,
+} from "./nativeAudioBridge";
+import {
+  getCurrentAudioOutputSinkId,
+  getSharedAudioContext,
+  releaseSharedAudioContext,
+  retainSharedAudioContext,
+  setSharedAudioOutputSink,
+  subscribeAudioOutputSink,
+} from "./sharedAudioContext";
+import {
+  isTauriRuntime,
+  listenPttStateChanged,
+  setPushToTalkConfig,
+  startNativeMic,
+  startWasapiLoopback,
+  stopNativeMic,
+  stopWasapiLoopback,
+  updateNativeMicControls,
+  type LoopbackMode,
+} from "./tauri";
+
+export type VoiceConnectionQuality =
+  | "excellent"
+  | "good"
+  | "poor"
+  | "lost"
+  | "unknown";
+
+export interface VoiceConnectionStats {
+  rttMs: number | null;
+  packetLossPct: number | null;
+  audioCodec: string | null;
+}
 
 export interface BrowserMediaSnapshot {
   connected: boolean;
@@ -31,17 +70,28 @@ export interface BrowserMediaSnapshot {
   micNotice: string | null;
   rmsLevel: number;
   webRnnoiseActive: boolean;
+  nativeRnnoiseActive: boolean;
+  pttActive: boolean;
+  micTesting: boolean;
+  loopbackMode: LoopbackMode | null;
+  connectionQuality: VoiceConnectionQuality;
+  remoteVideoPaused: boolean;
 }
+
+type SinkAwareAudioElement = HTMLAudioElement & {
+  setSinkId?: (sinkId: string) => Promise<void>;
+};
 
 interface AttachedAudioEntry {
   trackSid: string;
   participantIdentity: string;
   isScreenAudio: boolean;
   track: RemoteAudioTrack;
-  element: HTMLAudioElement;
+  element: SinkAwareAudioElement;
   sourceNode: MediaStreamAudioSourceNode | null;
   gainNode: GainNode | null;
   usingWebAudio: boolean;
+  retainedAudioCtx: boolean;
 }
 
 const HIGH_QUALITY_VOICE_PRESET = {
@@ -51,29 +101,47 @@ const HIGH_QUALITY_VOICE_PRESET = {
 let activeRoom: Room | null = null;
 let activeRoomName: string | null = null;
 let localMicTrack: LocalAudioTrack | null = null;
-let localScreenTracks: LocalTrack[] = [];
+let nativeMicHandle: NativeAudioStreamHandle | null = null;
+let localScreenVideoTrack: LocalVideoTrack | null = null;
+let localScreenAudioTrack: LocalAudioTrack | null = null;
+let nativeLoopbackHandle: NativeAudioStreamHandle | null = null;
 let hiddenAudioHost: HTMLDivElement | null = null;
-let playbackAudioCtx: AudioContext | null = null;
-let gestureUnlockBound = false;
 let joinSessionSeq = 0;
 let micPublishSeq = 0;
+
 let lastRequestedMicOpts: {
   deviceId?: string | null;
   label?: string | null;
-  rnnoiseEnabled: boolean;
+  noiseSuppressionMode: NoiseSuppressionMode;
+  vadGateThreshold: number;
+  inputGain: number;
 } | null = null;
+
+// Standalone mic test resources (used when testing outside a voice call or in WebRTC/Off mode)
+let standaloneTestHandle: NativeAudioStreamHandle | null = null;
+let standaloneWebTestStream: MediaStream | null = null;
+let standaloneWebTestSource: MediaStreamAudioSourceNode | null = null;
+let standaloneWebTestGain: GainNode | null = null;
+let standaloneWebTestAnalyser: AnalyserNode | null = null;
+let standaloneWebTestTimer: ReturnType<typeof setInterval> | null = null;
+let standaloneWebTestRetained = false;
 
 const attachedAudio = new Map<string, AttachedAudioEntry>();
 const remoteVideos = new Map<string, RemoteVideoTrack>();
+const remoteVideoPauseReasons = new Set<string>();
 
 let browserMuted = false;
 let browserDeafened = false;
-let browserRnnoiseEnabled = true;
+let browserNoiseMode: NoiseSuppressionMode = "native_rnnoise";
+let browserVadThreshold = 0.35;
+let browserInputGain = 1.0;
+let browserPttKey: number | null = null;
+let browserPttPressed = false;
 let currentUserVolumes: Record<string, number> = {};
 let currentScreenVolumes: Record<string, number> = {};
-
-let micAnalyserTimer: ReturnType<typeof setInterval> | null = null;
-let micAnalyserCtx: AudioContext | null = null;
+let pttListenerBound = false;
+let sinkListenerBound = false;
+let audioBridgeMetricsVisible = true;
 
 let snapshot: BrowserMediaSnapshot = {
   connected: false,
@@ -84,11 +152,19 @@ let snapshot: BrowserMediaSnapshot = {
   micNotice: null,
   rmsLevel: 0,
   webRnnoiseActive: false,
+  nativeRnnoiseActive: false,
+  pttActive: false,
+  micTesting: false,
+  loopbackMode: null,
+  connectionQuality: "unknown",
+  remoteVideoPaused: false,
 };
 
 const listeners = new Set<() => void>();
 let currentMicRms = 0;
+let currentMicVad = 0;
 const rmsListeners = new Set<() => void>();
+const vadListeners = new Set<() => void>();
 
 function setMicRms(nextRaw: number): void {
   const quantized =
@@ -96,6 +172,16 @@ function setMicRms(nextRaw: number): void {
   if (quantized === currentMicRms) return;
   currentMicRms = quantized;
   for (const listener of rmsListeners) {
+    listener();
+  }
+}
+
+function setMicVad(nextRaw: number): void {
+  const quantized =
+    nextRaw < 0.02 ? 0 : Math.min(1, Math.round(nextRaw * 50) / 50);
+  if (quantized === currentMicVad) return;
+  currentMicVad = quantized;
+  for (const listener of vadListeners) {
     listener();
   }
 }
@@ -111,6 +197,44 @@ export function useBrowserMicRms(): number {
     () => currentMicRms,
     () => 0,
   );
+}
+
+export function useBrowserMicVad(): number {
+  return useSyncExternalStore(
+    (cb) => {
+      vadListeners.add(cb);
+      return () => {
+        vadListeners.delete(cb);
+      };
+    },
+    () => currentMicVad,
+    () => 0,
+  );
+}
+
+export function setAudioBridgeMetricsVisible(visible: boolean): void {
+  audioBridgeMetricsVisible = visible;
+  nativeMicHandle?.setMetricsEnabled(visible);
+  standaloneTestHandle?.setMetricsEnabled(visible);
+  if (!visible) {
+    setMicRms(0);
+    setMicVad(0);
+  }
+}
+
+function mapConnectionQuality(q: ConnectionQuality): VoiceConnectionQuality {
+  switch (q) {
+    case ConnectionQuality.Excellent:
+      return "excellent";
+    case ConnectionQuality.Good:
+      return "good";
+    case ConnectionQuality.Poor:
+      return "poor";
+    case ConnectionQuality.Lost:
+      return "lost";
+    default:
+      return "unknown";
+  }
 }
 
 function collectRemoteParticipantIds(): string[] {
@@ -157,33 +281,100 @@ function updateSnapshot(patch: Partial<BrowserMediaSnapshot>): void {
   }
 }
 
-function ensurePlaybackAudioContext(): AudioContext | null {
-  if (typeof window === "undefined") return null;
-  const AudioCtx =
-    window.AudioContext ||
-    (window as unknown as { webkitAudioContext?: typeof AudioContext })
-      .webkitAudioContext;
-  if (!AudioCtx) return null;
-
-  if (!playbackAudioCtx || playbackAudioCtx.state === "closed") {
-    playbackAudioCtx = new AudioCtx({ latencyHint: "interactive" });
-  }
-
-  if (!gestureUnlockBound) {
-    gestureUnlockBound = true;
-    const resumeOnGesture = () => {
-      if (playbackAudioCtx && playbackAudioCtx.state === "suspended") {
-        void playbackAudioCtx.resume().catch(() => {});
+function ensureGlobalDesktopBindings(): void {
+  if (!sinkListenerBound) {
+    sinkListenerBound = true;
+    subscribeAudioOutputSink((sinkId) => {
+      for (const entry of attachedAudio.values()) {
+        if (typeof entry.element.setSinkId === "function") {
+          void entry.element.setSinkId(sinkId).catch(() => {});
+        }
       }
-    };
-    window.addEventListener("pointerdown", resumeOnGesture, { passive: true });
-    window.addEventListener("keydown", resumeOnGesture, { passive: true });
+    });
   }
 
-  if (playbackAudioCtx.state === "suspended") {
-    void playbackAudioCtx.resume().catch(() => {});
+  if (isTauriRuntime() && !pttListenerBound) {
+    pttListenerBound = true;
+    void listenPttStateChanged(({ active }) => {
+      browserPttPressed = active;
+      updateSnapshot({ pttActive: active });
+      // For native Rust mic mode, Rust gates audio frames in <1ms inside the audio thread.
+      // For WebRTC / Raw browser mic modes, mute/unmute the LiveKit track directly on edge.
+      if (localMicTrack && !nativeMicHandle && browserPttKey !== null) {
+        const shouldMute = browserMuted || browserDeafened || !active;
+        if (shouldMute) {
+          setMicRms(0);
+          void localMicTrack.mute().catch(() => {});
+        } else {
+          void localMicTrack.unmute().catch(() => {});
+        }
+      }
+    }).catch(() => {});
   }
-  return playbackAudioCtx;
+}
+
+function hasActiveWebAudioConsumer(): boolean {
+  if (nativeMicHandle || nativeLoopbackHandle) return true;
+  for (const entry of attachedAudio.values()) {
+    if (entry.usingWebAudio) return true;
+  }
+  return false;
+}
+
+function demoteEntryFromWebAudio(entry: AttachedAudioEntry): void {
+  try {
+    entry.sourceNode?.disconnect();
+  } catch {
+    // ignore
+  }
+  try {
+    entry.gainNode?.disconnect();
+  } catch {
+    // ignore
+  }
+  entry.sourceNode = null;
+  entry.gainNode = null;
+  entry.usingWebAudio = false;
+  if (entry.retainedAudioCtx) {
+    entry.retainedAudioCtx = false;
+    releaseSharedAudioContext();
+  }
+}
+
+function promoteEntryToWebAudio(
+  entry: AttachedAudioEntry,
+  targetGain: number,
+): boolean {
+  if (entry.usingWebAudio && entry.gainNode) return true;
+  if (!entry.track.mediaStreamTrack) return false;
+
+  const ctx = retainSharedAudioContext();
+  if (!ctx) return false;
+  entry.retainedAudioCtx = true;
+
+  try {
+    const mediaStream = new MediaStream([entry.track.mediaStreamTrack]);
+    const sourceNode = ctx.createMediaStreamSource(mediaStream);
+    const gainNode = ctx.createGain();
+    gainNode.gain.value = targetGain;
+    sourceNode.connect(gainNode);
+    gainNode.connect(ctx.destination);
+
+    entry.sourceNode = sourceNode;
+    entry.gainNode = gainNode;
+    entry.usingWebAudio = true;
+    // Keep remote WebRTC MediaStream attached to a muted <audio> element so Chromium
+    // continues decoding frames while audio routes cleanly through GainNode (>100% boost).
+    entry.element.muted = true;
+    entry.element.volume = 0;
+    if (ctx.state === "suspended") {
+      updateSnapshot({ audioPlaybackBlocked: true });
+    }
+    return true;
+  } catch {
+    demoteEntryFromWebAudio(entry);
+    return false;
+  }
 }
 
 function getHiddenAudioHost(): HTMLDivElement {
@@ -213,24 +404,36 @@ function applyPlaybackVolumes(): void {
       ? 0
       : Math.max(0, Math.min(2, volumePct / 100));
 
-    if (entry.usingWebAudio && entry.gainNode && playbackAudioCtx) {
-      try {
-        entry.gainNode.gain.setTargetAtTime(
-          targetGain,
-          playbackAudioCtx.currentTime,
-          0.015,
-        );
-      } catch {
-        entry.gainNode.gain.value = targetGain;
+    // Bypass Web Audio Graph completely for 0..100% (reduces Chromium AudioThread & Windows audiodg.exe load).
+    // Promote on-demand to GainNode ONLY for boost > 100% (101..200%).
+    if (targetGain > 1.001) {
+      if (promoteEntryToWebAudio(entry, targetGain) && entry.gainNode) {
+        const ctx = getSharedAudioContext();
+        try {
+          if (ctx) {
+            entry.gainNode.gain.setTargetAtTime(
+              targetGain,
+              ctx.currentTime,
+              0.015,
+            );
+          } else {
+            entry.gainNode.gain.value = targetGain;
+          }
+        } catch {
+          entry.gainNode.gain.value = targetGain;
+        }
+        entry.element.muted = true;
+        entry.element.volume = 0;
+        continue;
       }
-      // Keep raw <audio> element muted so audio plays solely through the GainNode (0%–200%)
-      entry.element.muted = true;
-      entry.element.volume = 0;
-    } else {
-      const clamped = Math.min(1, targetGain);
-      entry.track.setVolume(clamped);
-      entry.element.muted = browserDeafened || clamped === 0;
+    } else if (entry.usingWebAudio) {
+      demoteEntryFromWebAudio(entry);
     }
+
+    const clamped = Math.min(1, targetGain);
+    entry.track.setVolume(clamped);
+    entry.element.volume = clamped;
+    entry.element.muted = browserDeafened || clamped === 0;
   }
 }
 
@@ -241,18 +444,46 @@ function normalizeParticipantIdentity(identity: string): string {
 }
 
 function cleanupAudioEntry(entry: AttachedAudioEntry): void {
-  try {
-    entry.sourceNode?.disconnect();
-  } catch {
-    // ignore
-  }
-  try {
-    entry.gainNode?.disconnect();
-  } catch {
-    // ignore
-  }
+  demoteEntryFromWebAudio(entry);
   entry.track.detach(entry.element);
   entry.element.remove();
+}
+
+function syncRemoteVideoEnabledState(): void {
+  const paused = remoteVideoPauseReasons.size > 0;
+  if (snapshot.remoteVideoPaused !== paused) {
+    updateSnapshot({ remoteVideoPaused: paused });
+  }
+  if (!activeRoom || activeRoom.state === ConnectionState.Disconnected) return;
+
+  for (const participant of activeRoom.remoteParticipants.values()) {
+    for (const pub of participant.trackPublications.values()) {
+      if (pub.kind === Track.Kind.Video) {
+        try {
+          pub.setEnabled(!paused);
+          if (!paused) {
+            pub.setVideoQuality(VideoQuality.HIGH);
+          }
+        } catch {
+          // ignore transient state errors
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Pauses/resumes remote LiveKit video RTP decoding (SFU stops sending video packets
+ * while audio stays 100% live). Eliminates GPU video decode + RAM/VRAM usage when
+ * Cafofo is minimized to tray during games or when the voice stage is collapsed.
+ */
+export function setRemoteVideoPaused(reason: string, paused: boolean): void {
+  if (paused) {
+    remoteVideoPauseReasons.add(reason);
+  } else {
+    remoteVideoPauseReasons.delete(reason);
+  }
+  syncRemoteVideoEnabledState();
 }
 
 function attachRemoteTrack(
@@ -266,9 +497,13 @@ function attachRemoteTrack(
   if (track.kind === Track.Kind.Audio && track instanceof RemoteAudioTrack) {
     if (attachedAudio.has(sid)) return;
 
-    const element = track.attach() as HTMLAudioElement;
+    const element = track.attach() as SinkAwareAudioElement;
     element.autoplay = true;
     element.setAttribute("playsinline", "true");
+    const sinkId = getCurrentAudioOutputSinkId();
+    if (sinkId && typeof element.setSinkId === "function") {
+      void element.setSinkId(sinkId).catch(() => {});
+    }
     getHiddenAudioHost().appendChild(element);
 
     const isScreenAudio =
@@ -277,60 +512,42 @@ function attachRemoteTrack(
       publication.trackName === "screen-audio" ||
       participant.identity.endsWith("-screen");
 
-    let sourceNode: MediaStreamAudioSourceNode | null = null;
-    let gainNode: GainNode | null = null;
-    let usingWebAudio = false;
-
-    const ctx = ensurePlaybackAudioContext();
-    if (ctx && track.mediaStreamTrack) {
-      try {
-        const mediaStream = new MediaStream([track.mediaStreamTrack]);
-        sourceNode = ctx.createMediaStreamSource(mediaStream);
-        gainNode = ctx.createGain();
-        gainNode.gain.value = 1;
-        sourceNode.connect(gainNode);
-        gainNode.connect(ctx.destination);
-        usingWebAudio = true;
-        // Chrome/WebView2 requires the remote WebRTC MediaStream to stay attached to an <audio>
-        // element to decode frames, while muted so output goes cleanly through GainNode (0-200%).
-        element.muted = true;
-        element.volume = 0;
-      } catch {
-        sourceNode = null;
-        gainNode = null;
-        usingWebAudio = false;
-      }
-    }
-
     attachedAudio.set(sid, {
       trackSid: sid,
       participantIdentity: identity,
       isScreenAudio,
       track,
       element,
-      sourceNode,
-      gainNode,
-      usingWebAudio,
+      sourceNode: null,
+      gainNode: null,
+      usingWebAudio: false,
+      retainedAudioCtx: false,
     });
     applyPlaybackVolumes();
+    const attached = attachedAudio.get(sid);
     void element.play().catch(() => {
-      if (!usingWebAudio || ctx?.state === "suspended") {
+      if (!attached?.usingWebAudio) {
         updateSnapshot({ audioPlaybackBlocked: true });
       }
     });
-    if (ctx && ctx.state === "suspended") {
-      updateSnapshot({ audioPlaybackBlocked: true });
-    }
     return;
   }
 
   if (track.kind === Track.Kind.Video && track instanceof RemoteVideoTrack) {
+    const isPaused = remoteVideoPauseReasons.size > 0;
     const isScreenShare =
       publication.source === Track.Source.ScreenShare ||
       track.source === Track.Source.ScreenShare ||
       publication.trackName === "screen-video" ||
       participant.identity.endsWith("-screen");
-    if (isScreenShare && typeof publication.setVideoQuality === "function") {
+
+    if (isPaused) {
+      try {
+        publication.setEnabled(false);
+      } catch {
+        // ignore
+      }
+    } else if (isScreenShare && typeof publication.setVideoQuality === "function") {
       publication.setVideoQuality(VideoQuality.HIGH);
     }
 
@@ -371,26 +588,6 @@ function detachRemoteTrack(
   }
 }
 
-function stopMicMeter(): void {
-  if (micAnalyserTimer) {
-    clearInterval(micAnalyserTimer);
-    micAnalyserTimer = null;
-  }
-  if (micAnalyserCtx) {
-    void micAnalyserCtx.close().catch(() => {});
-    micAnalyserCtx = null;
-  }
-  if (snapshot.rmsLevel !== 0) {
-    updateSnapshot({ rmsLevel: 0 });
-  }
-}
-
-function startMicMeter(_track: LocalAudioTrack): void {
-  // Desativado: evita criar um AudioContext 48kHz + AnalyserNode + setInterval extra
-  // no WebView2. A detecção de fala local usa RoomEvent.ActiveSpeakersChanged nativo em C++.
-  stopMicMeter();
-}
-
 async function resolvePreferredBrowserMicId(
   preferredId?: string | null,
   preferredLabel?: string | null,
@@ -423,21 +620,28 @@ async function resolvePreferredBrowserMicId(
   return preferredId || undefined;
 }
 
-async function applyRnnoiseToLocalMic(
-  track: LocalAudioTrack,
-  enabled: boolean,
-): Promise<void> {
-  // Usa supressão de ruído nativa C++ do WebRTC (Chromium/WebView2), economizando
-  // ~8-12% de CPU e ~80 MB de RAM comparado ao AudioWorklet + RNNoise WASM.
-  await track.stopProcessor().catch(() => {});
-  await track.mediaStreamTrack
-    .applyConstraints({
-      echoCancellation: true,
-      autoGainControl: true,
-      noiseSuppression: enabled,
-    })
-    .catch(() => {});
-  updateSnapshot({ webRnnoiseActive: false });
+async function teardownLocalMic(): Promise<void> {
+  if (nativeMicHandle) {
+    nativeMicHandle.stop();
+    nativeMicHandle = null;
+  }
+  if (isTauriRuntime()) {
+    await stopNativeMic().catch(() => {});
+  }
+  if (localMicTrack) {
+    if (activeRoom) {
+      await activeRoom.localParticipant
+        .unpublishTrack(localMicTrack)
+        .catch(() => {});
+    }
+    await localMicTrack.stopProcessor().catch(() => {});
+    localMicTrack.stop();
+    localMicTrack = null;
+  }
+  updateSnapshot({
+    nativeRnnoiseActive: false,
+    webRnnoiseActive: false,
+  });
 }
 
 function isTransientPublishError(err: unknown): boolean {
@@ -488,25 +692,79 @@ async function waitForRoomConnected(
   });
 }
 
+async function createWebMicTrack(params: {
+  deviceId?: string | null;
+  label?: string | null;
+  noiseSuppressionMode: NoiseSuppressionMode;
+}): Promise<{ track: LocalAudioTrack; webRnnoiseActive: boolean }> {
+  const resolvedId = await resolvePreferredBrowserMicId(
+    params.deviceId,
+    params.label,
+  );
+  const wantWebRtcAec = params.noiseSuppressionMode === "webrtc_aec";
+  const wantWebRnnoise =
+    !isTauriRuntime() && params.noiseSuppressionMode === "native_rnnoise";
+
+  const baseConstraints = {
+    echoCancellation: wantWebRtcAec || wantWebRnnoise,
+    autoGainControl: wantWebRtcAec || wantWebRnnoise,
+    noiseSuppression: wantWebRtcAec,
+  };
+
+  let audioTrack: LocalAudioTrack;
+  if (resolvedId) {
+    try {
+      audioTrack = await createLocalAudioTrack({
+        deviceId: { exact: resolvedId },
+        ...baseConstraints,
+      });
+    } catch {
+      try {
+        audioTrack = await createLocalAudioTrack({
+          deviceId: resolvedId,
+          ...baseConstraints,
+        });
+      } catch {
+        audioTrack = await createLocalAudioTrack(baseConstraints);
+      }
+    }
+  } else {
+    audioTrack = await createLocalAudioTrack(baseConstraints);
+  }
+
+  // Lazy-load Web RNNoise WASM ONLY on pure Web browsers (0 KB / 0 MB on Desktop!)
+  let webRnnoiseActive = false;
+  if (wantWebRnnoise) {
+    try {
+      const mod = await import("./webRnnoiseProcessor");
+      if (mod.isWebRnnoiseSupported()) {
+        await audioTrack.setProcessor(mod.createWebRnnoiseProcessor());
+        webRnnoiseActive = true;
+      } else {
+        await audioTrack.mediaStreamTrack
+          .applyConstraints({ noiseSuppression: true })
+          .catch(() => {});
+      }
+    } catch {
+      await audioTrack.mediaStreamTrack
+        .applyConstraints({ noiseSuppression: true })
+        .catch(() => {});
+    }
+  }
+
+  return { track: audioTrack, webRnnoiseActive };
+}
+
 async function createAndPublishBrowserMic(
   room: Room,
   opts: {
     deviceId?: string | null;
     label?: string | null;
-    rnnoiseEnabled: boolean;
+    noiseSuppressionMode: NoiseSuppressionMode;
+    vadGateThreshold: number;
+    inputGain: number;
   },
 ): Promise<void> {
-  if (
-    typeof navigator === "undefined" ||
-    !navigator.mediaDevices?.getUserMedia
-  ) {
-    updateSnapshot({
-      micNotice:
-        "Microfone bloqueado pelo navegador fora de HTTPS/localhost (modo ouvinte ativo).",
-    });
-    return;
-  }
-
   const publishSeq = ++micPublishSeq;
   lastRequestedMicOpts = { ...opts };
 
@@ -515,82 +773,126 @@ async function createAndPublishBrowserMic(
     publishSeq !== micPublishSeq ||
     room.state === ConnectionState.Disconnected;
 
-  if (localMicTrack) {
-    stopMicMeter();
-    await room.localParticipant.unpublishTrack(localMicTrack).catch(() => {});
-    await localMicTrack.stopProcessor().catch(() => {});
-    localMicTrack.stop();
-    localMicTrack = null;
-  }
-
-  const resolvedId = await resolvePreferredBrowserMicId(
-    opts.deviceId,
-    opts.label,
-  );
+  // Stop any standalone mic test cleanly before binding live call mic
+  await stopLocalMicTest();
+  await teardownLocalMic();
   if (isStale()) return;
 
-  // Usa supressão de ruído nativa C++ do WebRTC para manter CPU < 2% durante jogos
-  const useWasmRnnoise = false;
+  let audioTrack: LocalAudioTrack | null = null;
+  let usedNativeRust = false;
+  let webRnnoiseActive = false;
+  let fallbackNotice: string | null = null;
 
-  // Do NOT pass rigid sampleRate/channelCount constraints to getUserMedia: many
-  // headsets/USB/virtual mics reject 48kHz/mono with OverconstrainedError.
-  // WebRnnoiseProcessor's 48kHz AudioContext automatically resamples any mic hardware.
-  let audioTrack: LocalAudioTrack;
-  if (resolvedId) {
+  // Desktop Option B Path: Native Rust `nnnoiseless` + VAD Noise Gate via LocalAudioBridge -> Worker -> AudioWorklet
+  if (isTauriRuntime() && opts.noiseSuppressionMode === "native_rnnoise") {
     try {
-      audioTrack = await createLocalAudioTrack({
-        deviceId: { exact: resolvedId },
-        echoCancellation: true,
-        autoGainControl: true,
-        noiseSuppression: !useWasmRnnoise && opts.rnnoiseEnabled,
+      const nativeDeviceHint = opts.label || opts.deviceId || null;
+      await startNativeMic({
+        deviceId: nativeDeviceHint,
+        rnnoiseEnabled: true,
+        vadGateThreshold: opts.vadGateThreshold,
+        inputGain: opts.inputGain,
       });
-    } catch {
-      try {
-        audioTrack = await createLocalAudioTrack({
-          deviceId: resolvedId,
-          echoCancellation: true,
-          autoGainControl: true,
-          noiseSuppression: opts.rnnoiseEnabled,
-        });
-      } catch {
-        audioTrack = await createLocalAudioTrack({
-          echoCancellation: true,
-          autoGainControl: true,
-          noiseSuppression: opts.rnnoiseEnabled,
-        });
+      if (isStale()) {
+        await stopNativeMic().catch(() => {});
+        return;
       }
+
+      const handle = await openNativeAudioBridgeStream({
+        route: "mic",
+        channels: 1,
+        onMetrics: ({ rms, vad }) => {
+          setMicRms(rms);
+          setMicVad(vad);
+          const speakingNow =
+            !browserMuted &&
+            !browserDeafened &&
+            (browserPttKey === null || browserPttPressed) &&
+            (rms > 0.018 || vad >= Math.max(0.35, browserVadThreshold));
+          useVoiceStore.getState().setLocalSpeaking(speakingNow);
+        },
+      });
+
+      if (isStale()) {
+        handle.stop();
+        await stopNativeMic().catch(() => {});
+        return;
+      }
+
+      handle.setMetricsEnabled(audioBridgeMetricsVisible);
+      await updateNativeMicControls({
+        muted: browserMuted,
+        deafened: browserDeafened,
+        rnnoiseEnabled: true,
+        vadGateThreshold: opts.vadGateThreshold,
+        inputGain: opts.inputGain,
+      });
+
+      nativeMicHandle = handle;
+      audioTrack = new LocalAudioTrack(handle.mediaStreamTrack, undefined, false);
+      usedNativeRust = true;
+    } catch (err) {
+      await stopNativeMic().catch(() => {});
+      const reason = err instanceof Error ? err.message : String(err);
+      fallbackNotice = `Microfone nativo Rust indisponível (${reason}); usando WebRTC + Eco.`;
     }
-  } else {
-    audioTrack = await createLocalAudioTrack({
-      echoCancellation: true,
-      autoGainControl: true,
-      noiseSuppression: !useWasmRnnoise && opts.rnnoiseEnabled,
+  }
+
+  // Fallback / WebRTC AEC / Raw 48kHz path
+  if (!audioTrack) {
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices?.getUserMedia
+    ) {
+      updateSnapshot({
+        micNotice:
+          "Microfone bloqueado pelo navegador fora de HTTPS/localhost (modo ouvinte ativo).",
+      });
+      return;
+    }
+
+    const effectiveMode: NoiseSuppressionMode =
+      opts.noiseSuppressionMode === "native_rnnoise" && isTauriRuntime()
+        ? "webrtc_aec"
+        : opts.noiseSuppressionMode;
+
+    const built = await createWebMicTrack({
+      deviceId: opts.deviceId,
+      label: opts.label,
+      noiseSuppressionMode: effectiveMode,
     });
+    audioTrack = built.track;
+    webRnnoiseActive = built.webRnnoiseActive;
   }
 
   if (isStale()) {
-    audioTrack.stop();
-    return;
-  }
-
-  if (browserMuted || browserDeafened) {
-    await audioTrack.mute();
-  }
-
-  // Attach 48kHz AudioContext + RNNoise WASM processor BEFORE publishing so the very
-  // first audio frame sent into LiveKit is already noise-suppressed (0ms delay).
-  await applyRnnoiseToLocalMic(audioTrack, opts.rnnoiseEnabled);
-
-  if (isStale()) {
+    if (nativeMicHandle) {
+      nativeMicHandle.stop();
+      nativeMicHandle = null;
+      await stopNativeMic().catch(() => {});
+    }
     await audioTrack.stopProcessor().catch(() => {});
     audioTrack.stop();
     return;
+  }
+
+  const shouldBeMuted =
+    browserMuted ||
+    browserDeafened ||
+    (!usedNativeRust && browserPttKey !== null && !browserPttPressed);
+  if (shouldBeMuted && !usedNativeRust) {
+    await audioTrack.mute();
   }
 
   const maxAttempts = 3;
   let lastErr: unknown = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     if (isStale()) {
+      if (nativeMicHandle) {
+        nativeMicHandle.stop();
+        nativeMicHandle = null;
+        await stopNativeMic().catch(() => {});
+      }
       await audioTrack.stopProcessor().catch(() => {});
       audioTrack.stop();
       return;
@@ -598,6 +900,11 @@ async function createAndPublishBrowserMic(
 
     const ready = await waitForRoomConnected(room, 10_000);
     if (isStale()) {
+      if (nativeMicHandle) {
+        nativeMicHandle.stop();
+        nativeMicHandle = null;
+        await stopNativeMic().catch(() => {});
+      }
       await audioTrack.stopProcessor().catch(() => {});
       audioTrack.stop();
       return;
@@ -631,6 +938,11 @@ async function createAndPublishBrowserMic(
   }
 
   if (lastErr) {
+    if (nativeMicHandle) {
+      nativeMicHandle.stop();
+      nativeMicHandle = null;
+      await stopNativeMic().catch(() => {});
+    }
     await audioTrack.stopProcessor().catch(() => {});
     audioTrack.stop();
     if (isStale()) return;
@@ -639,14 +951,22 @@ async function createAndPublishBrowserMic(
 
   if (isStale()) {
     await room.localParticipant.unpublishTrack(audioTrack).catch(() => {});
+    if (nativeMicHandle) {
+      nativeMicHandle.stop();
+      nativeMicHandle = null;
+      await stopNativeMic().catch(() => {});
+    }
     await audioTrack.stopProcessor().catch(() => {});
     audioTrack.stop();
     return;
   }
 
   localMicTrack = audioTrack;
-  startMicMeter(audioTrack);
-  updateSnapshot({ micNotice: null });
+  updateSnapshot({
+    micNotice: fallbackNotice,
+    nativeRnnoiseActive: usedNativeRust,
+    webRnnoiseActive,
+  });
 }
 
 export async function retryBrowserMicPublish(): Promise<void> {
@@ -669,21 +989,253 @@ export async function retryBrowserMicPublish(): Promise<void> {
   }
 }
 
+export async function startLocalMicTest(): Promise<void> {
+  await stopLocalMicTest();
+  const vs = useVoiceStore.getState();
+
+  // If native Rust mic is already running inside a call, just tap local monitor!
+  if (nativeMicHandle) {
+    await updateNativeMicControls({ micTestMode: true }).catch(() => {});
+    nativeMicHandle.setMetricsEnabled(true);
+    nativeMicHandle.setLocalMonitorEnabled(true);
+    updateSnapshot({ micTesting: true });
+    return;
+  }
+
+  // Standalone Desktop native RNNoise test (outside a voice call)
+  if (isTauriRuntime() && vs.noiseSuppressionMode === "native_rnnoise") {
+    try {
+      await startNativeMic({
+        deviceId: vs.selectedMicLabel || vs.selectedMicDeviceId || null,
+        rnnoiseEnabled: true,
+        vadGateThreshold: vs.vadGateThreshold,
+        inputGain: vs.inputGain,
+      });
+      await updateNativeMicControls({ micTestMode: true }).catch(() => {});
+      const handle = await openNativeAudioBridgeStream({
+        route: "mic",
+        channels: 1,
+        onMetrics: ({ rms, vad }) => {
+          setMicRms(rms);
+          setMicVad(vad);
+        },
+      });
+      handle.setMetricsEnabled(true);
+      handle.setLocalMonitorEnabled(true);
+      standaloneTestHandle = handle;
+      updateSnapshot({ micTesting: true });
+      return;
+    } catch {
+      await stopNativeMic().catch(() => {});
+      // Fall through to Web Audio test below
+    }
+  }
+
+  if (
+    typeof navigator === "undefined" ||
+    !navigator.mediaDevices?.getUserMedia
+  ) {
+    return;
+  }
+
+  const resolvedId = await resolvePreferredBrowserMicId(
+    vs.selectedMicDeviceId,
+    vs.selectedMicLabel,
+  );
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: {
+      deviceId: resolvedId ? { ideal: resolvedId } : undefined,
+      echoCancellation: vs.noiseSuppressionMode === "webrtc_aec",
+      noiseSuppression: vs.noiseSuppressionMode !== "off",
+      autoGainControl: vs.noiseSuppressionMode !== "off",
+    },
+    video: false,
+  });
+
+  const ctx = retainSharedAudioContext();
+  if (!ctx) {
+    stream.getTracks().forEach((t) => t.stop());
+    return;
+  }
+  standaloneWebTestRetained = true;
+  if (ctx.state === "suspended") {
+    await ctx.resume().catch(() => {});
+  }
+
+  const source = ctx.createMediaStreamSource(stream);
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 512;
+  const gain = ctx.createGain();
+  gain.gain.value = Math.max(0.2, Math.min(1.5, vs.inputGain * 0.85));
+
+  source.connect(analyser);
+  analyser.connect(gain);
+  gain.connect(ctx.destination);
+
+  const samples = new Float32Array(analyser.fftSize);
+  standaloneWebTestTimer = setInterval(() => {
+    analyser.getFloatTimeDomainData(samples);
+    let sumSq = 0;
+    for (let i = 0; i < samples.length; i++) {
+      sumSq += samples[i] * samples[i];
+    }
+    const rms = Math.sqrt(sumSq / samples.length);
+    setMicRms(rms);
+    setMicVad(rms > 0.02 ? Math.min(1, rms * 6) : 0);
+  }, 65);
+
+  standaloneWebTestStream = stream;
+  standaloneWebTestSource = source;
+  standaloneWebTestGain = gain;
+  standaloneWebTestAnalyser = analyser;
+  updateSnapshot({ micTesting: true });
+}
+
+export async function stopLocalMicTest(): Promise<void> {
+  if (nativeMicHandle) {
+    nativeMicHandle.setLocalMonitorEnabled(false);
+    nativeMicHandle.setMetricsEnabled(audioBridgeMetricsVisible);
+    await updateNativeMicControls({ micTestMode: false }).catch(() => {});
+  }
+
+  if (standaloneTestHandle) {
+    standaloneTestHandle.stop();
+    standaloneTestHandle = null;
+    if (isTauriRuntime() && !nativeMicHandle) {
+      await stopNativeMic().catch(() => {});
+    }
+    setMicRms(0);
+    setMicVad(0);
+  }
+
+  if (standaloneWebTestTimer) {
+    clearInterval(standaloneWebTestTimer);
+    standaloneWebTestTimer = null;
+  }
+  try {
+    standaloneWebTestSource?.disconnect();
+    standaloneWebTestAnalyser?.disconnect();
+    standaloneWebTestGain?.disconnect();
+  } catch {
+    // ignore
+  }
+  standaloneWebTestStream?.getTracks().forEach((t) => t.stop());
+  standaloneWebTestStream = null;
+  standaloneWebTestSource = null;
+  standaloneWebTestGain = null;
+  standaloneWebTestAnalyser = null;
+
+  if (standaloneWebTestRetained) {
+    standaloneWebTestRetained = false;
+    releaseSharedAudioContext();
+  }
+
+  if (snapshot.micTesting) {
+    updateSnapshot({ micTesting: false });
+  }
+}
+
+async function teardownScreenAudioOnly(): Promise<void> {
+  if (nativeLoopbackHandle) {
+    nativeLoopbackHandle.stop();
+    nativeLoopbackHandle = null;
+  }
+  if (isTauriRuntime()) {
+    await stopWasapiLoopback().catch(() => {});
+  }
+  if (localScreenAudioTrack) {
+    if (activeRoom) {
+      await activeRoom.localParticipant
+        .unpublishTrack(localScreenAudioTrack)
+        .catch(() => {});
+    }
+    localScreenAudioTrack.stop();
+    localScreenAudioTrack = null;
+  }
+  updateSnapshot({ loopbackMode: null });
+}
+
+async function teardownAllScreenTracks(): Promise<void> {
+  await teardownScreenAudioOnly();
+  if (localScreenVideoTrack) {
+    if (activeRoom) {
+      await activeRoom.localParticipant
+        .unpublishTrack(localScreenVideoTrack)
+        .catch(() => {});
+    }
+    localScreenVideoTrack.stop();
+    localScreenVideoTrack = null;
+  }
+  updateSnapshot({ localScreenVideoTrack: null, loopbackMode: null });
+}
+
+async function startDesktopWasapiScreenAudio(params: {
+  audioMode: ScreenAudioMode;
+  pid?: number | null;
+}): Promise<void> {
+  await teardownScreenAudioOnly();
+  if (!activeRoom || !isTauriRuntime() || params.audioMode === "none") {
+    return;
+  }
+
+  const targetMode =
+    params.audioMode === "include_pid" && params.pid && params.pid > 0
+      ? "IncludeProcessTree"
+      : "ExcludeProcessTree";
+  const targetPid = targetMode === "IncludeProcessTree" ? params.pid! : null;
+
+  const loopbackMode = await startWasapiLoopback({
+    targetMode,
+    targetPid,
+  });
+
+  const handle = await openNativeAudioBridgeStream({
+    route: "loopback",
+    channels: 2,
+  });
+
+  const audioTrack = new LocalAudioTrack(
+    handle.mediaStreamTrack,
+    undefined,
+    false,
+  );
+  try {
+    await activeRoom.localParticipant.publishTrack(audioTrack, {
+      source: Track.Source.ScreenShareAudio,
+      name: "screen-audio",
+      audioPreset: AudioPresets.musicStereo,
+      dtx: false,
+      red: true,
+    });
+  } catch (err) {
+    handle.stop();
+    audioTrack.stop();
+    await stopWasapiLoopback().catch(() => {});
+    throw err;
+  }
+
+  nativeLoopbackHandle = handle;
+  localScreenAudioTrack = audioTrack;
+  updateSnapshot({ loopbackMode });
+}
+
 async function cleanupRoom(): Promise<void> {
   micPublishSeq += 1;
   lastRequestedMicOpts = null;
-  stopMicMeter();
+  setMicRms(0);
+  setMicVad(0);
+  useVoiceStore.getState().setLocalSpeaking(false);
 
-  if (localMicTrack) {
-    await localMicTrack.stopProcessor().catch(() => {});
-    localMicTrack.stop();
-    localMicTrack = null;
+  if (isTauriRuntime()) {
+    await setPushToTalkConfig({
+      vkCode: browserPttKey,
+      inVoiceCall: false,
+    }).catch(() => {});
   }
 
-  for (const track of localScreenTracks) {
-    track.stop();
-  }
-  localScreenTracks = [];
+  await stopLocalMicTest();
+  await teardownAllScreenTracks();
+  await teardownLocalMic();
 
   for (const entry of attachedAudio.values()) {
     cleanupAudioEntry(entry);
@@ -706,6 +1258,12 @@ async function cleanupRoom(): Promise<void> {
     micNotice: null,
     rmsLevel: 0,
     webRnnoiseActive: false,
+    nativeRnnoiseActive: false,
+    pttActive: false,
+    micTesting: false,
+    loopbackMode: null,
+    connectionQuality: "unknown",
+    remoteVideoPaused: remoteVideoPauseReasons.size > 0,
   };
   for (const listener of listeners) {
     listener();
@@ -720,8 +1278,9 @@ export function canBrowserScreenShare(): boolean {
 }
 
 export async function unlockBrowserAudioPlayback(): Promise<void> {
-  if (playbackAudioCtx && playbackAudioCtx.state === "suspended") {
-    await playbackAudioCtx.resume().catch(() => {});
+  const ctx = getSharedAudioContext();
+  if (ctx && ctx.state === "suspended") {
+    await ctx.resume().catch(() => {});
   }
   if (!activeRoom) return;
   await activeRoom.startAudio().catch(() => {});
@@ -729,7 +1288,7 @@ export async function unlockBrowserAudioPlayback(): Promise<void> {
     void entry.element.play().catch(() => {});
   }
   const stillBlocked =
-    !activeRoom.canPlaybackAudio || playbackAudioCtx?.state === "suspended";
+    !activeRoom.canPlaybackAudio || ctx?.state === "suspended";
   updateSnapshot({ audioPlaybackBlocked: stillBlocked });
 }
 
@@ -751,6 +1310,74 @@ export async function listBrowserAudioInputs(): Promise<
     }));
 }
 
+export async function getVoiceConnectionStats(): Promise<VoiceConnectionStats> {
+  if (!activeRoom || activeRoom.state !== ConnectionState.Connected) {
+    return { rttMs: null, packetLossPct: null, audioCodec: null };
+  }
+  try {
+    const pc = (
+      activeRoom as unknown as {
+        engine?: {
+          pcManager?: {
+            publisher?: { pc?: RTCPeerConnection };
+            subscriber?: { pc?: RTCPeerConnection };
+          };
+        };
+      }
+    ).engine?.pcManager;
+    const targetPc = pc?.publisher?.pc ?? pc?.subscriber?.pc;
+    if (!targetPc || typeof targetPc.getStats !== "function") {
+      return { rttMs: null, packetLossPct: null, audioCodec: null };
+    }
+    const report = await targetPc.getStats();
+    let rttMs: number | null = null;
+    let packetsLost = 0;
+    let packetsTotal = 0;
+    let audioCodec: string | null = null;
+    const codecsById = new Map<string, string>();
+
+    report.forEach((stat) => {
+      if (stat.type === "codec" && typeof stat.mimeType === "string") {
+        codecsById.set(stat.id, stat.mimeType.replace(/^audio\//i, "").toUpperCase());
+      }
+    });
+
+    report.forEach((stat) => {
+      if (
+        stat.type === "candidate-pair" &&
+        (stat.state === "succeeded" || stat.nominated) &&
+        typeof stat.currentRoundTripTime === "number"
+      ) {
+        rttMs = Math.round(stat.currentRoundTripTime * 1000);
+      }
+      if (stat.type === "remote-inbound-rtp" && stat.kind === "audio") {
+        if (typeof stat.roundTripTime === "number" && rttMs === null) {
+          rttMs = Math.round(stat.roundTripTime * 1000);
+        }
+        if (typeof stat.packetsLost === "number") {
+          packetsLost += Math.max(0, stat.packetsLost);
+        }
+      }
+      if (stat.type === "outbound-rtp" && stat.kind === "audio") {
+        if (typeof stat.packetsSent === "number") {
+          packetsTotal += stat.packetsSent;
+        }
+        if (typeof stat.codecId === "string" && !audioCodec) {
+          audioCodec = codecsById.get(stat.codecId) ?? null;
+        }
+      }
+    });
+
+    const packetLossPct =
+      packetsTotal > 0
+        ? Math.min(100, Math.round((packetsLost / (packetsTotal + packetsLost)) * 1000) / 10)
+        : 0;
+    return { rttMs, packetLossPct, audioCodec };
+  } catch {
+    return { rttMs: null, packetLossPct: null, audioCodec: null };
+  }
+}
+
 export function useBrowserRemoteMedia(): BrowserMediaSnapshot {
   return useSyncExternalStore(
     (listener) => {
@@ -765,6 +1392,9 @@ export function useBrowserRemoteMedia(): BrowserMediaSnapshot {
 export async function startBrowserScreenShare(params?: {
   targetFps?: number;
   shareAudio?: boolean;
+  preset?: ScreenSharePresetId;
+  audioMode?: ScreenAudioMode;
+  pid?: number;
 }): Promise<void> {
   if (!activeRoom) {
     throw new Error("Conecte em uma sala de voz antes de transmitir.");
@@ -775,35 +1405,30 @@ export async function startBrowserScreenShare(params?: {
     );
   }
 
-  // Stop any previous local screen share cleanly first
-  if (localScreenTracks.length > 0) {
-    for (const oldTrack of localScreenTracks) {
-      await activeRoom.localParticipant.unpublishTrack(oldTrack).catch(() => {});
-      oldTrack.stop();
-    }
-    localScreenTracks = [];
-    updateSnapshot({ localScreenVideoTrack: null });
-  }
+  await teardownAllScreenTracks();
 
-  const targetFps = params?.targetFps ?? 60;
-  const shareAudio = params?.shareAudio ?? true;
+  const presetSpec = SCREEN_SHARE_PRESETS[params?.preset ?? "1080p60"];
+  const targetFps = params?.targetFps ?? presetSpec.fps;
+  const audioMode: ScreenAudioMode =
+    params?.audioMode ?? (params?.shareAudio === false ? "none" : "exclude_self");
+  const isDesktop = isTauriRuntime();
 
+  // On Desktop Option B: capture ONLY video via GPU-accelerated getDisplayMedia
+  // (`audio: false` so WebView2 never grabs echoey system audio & works on both Windows and Screens),
+  // and pair with isolated WASAPI Process Loopback (Include Game PID or Exclude Cafofo PID).
   const stream = await navigator.mediaDevices.getDisplayMedia({
     video: {
-      width: { ideal: 1920 },
-      height: { ideal: 1080 },
+      width: { ideal: presetSpec.width },
+      height: { ideal: presetSpec.height },
       frameRate: { ideal: targetFps },
     },
-    audio: shareAudio,
+    audio: isDesktop ? false : audioMode !== "none",
   });
-
-  const publishedTracks: LocalTrack[] = [];
-  let localPreviewVideo: LocalVideoTrack | null = null;
 
   const [videoMediaTrack] = stream.getVideoTracks();
   if (videoMediaTrack) {
     try {
-      videoMediaTrack.contentHint = targetFps >= 45 ? "motion" : "detail";
+      videoMediaTrack.contentHint = presetSpec.contentHint;
     } catch {
       // contentHint is optional on some browsers
     }
@@ -813,43 +1438,56 @@ export async function startBrowserScreenShare(params?: {
       name: "screen-video",
       videoCodec: "h264",
       simulcast: false,
-      degradationPreference: "maintain-framerate",
+      degradationPreference:
+        targetFps >= 45 ? "maintain-framerate" : "maintain-resolution",
       videoEncoding: {
-        maxBitrate: 3_500_000,
+        maxBitrate: presetSpec.maxBitrate,
         maxFramerate: targetFps,
       },
     });
     videoMediaTrack.addEventListener(
       "ended",
       () => {
-        if (localScreenTracks.includes(localVideo)) {
+        if (localScreenVideoTrack === localVideo) {
           void useVoiceStore.getState().stopWindowShare().catch(() => {});
         }
       },
       { once: true },
     );
-    publishedTracks.push(localVideo);
-    localPreviewVideo = localVideo;
+    localScreenVideoTrack = localVideo;
+    updateSnapshot({ localScreenVideoTrack: localVideo });
   }
 
-  const [audioMediaTrack] = stream.getAudioTracks();
-  if (audioMediaTrack) {
-    const localAudio = new LocalAudioTrack(audioMediaTrack, undefined, false);
-    await activeRoom.localParticipant.publishTrack(localAudio, {
-      source: Track.Source.ScreenShareAudio,
-      name: "screen-audio",
-      audioPreset: AudioPresets.musicStereo,
-      dtx: false,
-      red: true,
-    });
-    publishedTracks.push(localAudio);
+  if (isDesktop) {
+    if (audioMode !== "none") {
+      try {
+        await startDesktopWasapiScreenAudio({
+          audioMode,
+          pid: params?.pid ?? null,
+        });
+      } catch (err) {
+        console.warn("[Cafofo] WASAPI screen audio unavailable:", err);
+      }
+    }
+  } else {
+    const [audioMediaTrack] = stream.getAudioTracks();
+    if (audioMediaTrack) {
+      const localAudio = new LocalAudioTrack(audioMediaTrack, undefined, false);
+      await activeRoom.localParticipant.publishTrack(localAudio, {
+        source: Track.Source.ScreenShareAudio,
+        name: "screen-audio",
+        audioPreset: AudioPresets.musicStereo,
+        dtx: false,
+        red: true,
+      });
+      localScreenAudioTrack = localAudio;
+    }
   }
-
-  localScreenTracks = publishedTracks;
-  updateSnapshot({ localScreenVideoTrack: localPreviewVideo });
 }
 
 export function createBrowserLiveKitTransport(): VoiceTransportAdapter {
+  ensureGlobalDesktopBindings();
+
   return {
     isConnectedToRoom: (roomName: string) => {
       return Boolean(
@@ -881,7 +1519,11 @@ export function createBrowserLiveKitTransport(): VoiceTransportAdapter {
       roomName,
       micDeviceId,
       micDeviceLabel,
+      outputDeviceId,
       rnnoiseEnabled,
+      noiseSuppressionMode,
+      vadGateThreshold,
+      inputGain,
     }) => {
       const targetRoomName = roomName ?? null;
       if (
@@ -897,18 +1539,27 @@ export function createBrowserLiveKitTransport(): VoiceTransportAdapter {
       await cleanupRoom();
       if (myJoinSeq !== joinSessionSeq) return;
 
-      ensurePlaybackAudioContext();
-
-      if (typeof rnnoiseEnabled === "boolean") {
-        browserRnnoiseEnabled = rnnoiseEnabled;
+      if (outputDeviceId !== undefined) {
+        await setSharedAudioOutputSink(outputDeviceId ?? null);
       }
-      if (browserRnnoiseEnabled) {
-        preloadWebRnnoise();
+
+      if (noiseSuppressionMode) {
+        browserNoiseMode = noiseSuppressionMode;
+      } else if (typeof rnnoiseEnabled === "boolean") {
+        browserNoiseMode = rnnoiseEnabled ? "native_rnnoise" : "off";
+      }
+      if (typeof vadGateThreshold === "number") {
+        browserVadThreshold = vadGateThreshold;
+      }
+      if (typeof inputGain === "number") {
+        browserInputGain = inputGain;
       }
 
       const room = new Room({
         adaptiveStream: false,
-        dynacast: false,
+        // dynacast: true pauses upstream video publishing when 0 peers are watching
+        // (e.g. everyone minimized or collapsed the stage), saving streamer CPU + server egress.
+        dynacast: true,
         publishDefaults: {
           audioPreset: HIGH_QUALITY_VOICE_PRESET,
           dtx: true,
@@ -917,7 +1568,7 @@ export function createBrowserLiveKitTransport(): VoiceTransportAdapter {
           simulcast: false,
           degradationPreference: "maintain-framerate",
           screenShareEncoding: {
-            maxBitrate: 3_500_000,
+            maxBitrate: 6_500_000,
             maxFramerate: 60,
           },
         },
@@ -946,8 +1597,6 @@ export function createBrowserLiveKitTransport(): VoiceTransportAdapter {
       room.on(RoomEvent.ParticipantDisconnected, (participant) => {
         if (activeRoom !== room) return;
         const normalizedId = normalizeParticipantIdentity(participant.identity);
-        // Only clean up tracks belonging to this exact participant identity if no sibling
-        // identity (e.g. `<id>` vs `<id>-screen`) remains connected
         let stillHasSibling = false;
         for (const other of room.remoteParticipants.values()) {
           if (normalizeParticipantIdentity(other.identity) === normalizedId) {
@@ -963,7 +1612,6 @@ export function createBrowserLiveKitTransport(): VoiceTransportAdapter {
             }
           }
           remoteVideos.delete(normalizedId);
-          // If signaling had already marked this peer as reconnecting/gone, remove them now
           const voiceState = useVoiceStore.getState();
           const existingPeer = voiceState.peers[normalizedId];
           if (existingPeer?.reconnecting) {
@@ -977,10 +1625,19 @@ export function createBrowserLiveKitTransport(): VoiceTransportAdapter {
 
       room.on(RoomEvent.AudioPlaybackStatusChanged, () => {
         if (activeRoom !== room) return;
+        const ctxBlocked =
+          hasActiveWebAudioConsumer() &&
+          getSharedAudioContext()?.state === "suspended";
         updateSnapshot({
-          audioPlaybackBlocked:
-            !room.canPlaybackAudio || playbackAudioCtx?.state === "suspended",
+          audioPlaybackBlocked: !room.canPlaybackAudio || ctxBlocked,
         });
+      });
+
+      room.on(RoomEvent.ConnectionQualityChanged, (quality, participant) => {
+        if (activeRoom !== room) return;
+        if (participant.identity === room.localParticipant.identity) {
+          updateSnapshot({ connectionQuality: mapConnectionQuality(quality) });
+        }
       });
 
       room.on(RoomEvent.ActiveSpeakersChanged, (speakers) => {
@@ -992,6 +1649,20 @@ export function createBrowserLiveKitTransport(): VoiceTransportAdapter {
         const localId = normalizeParticipantIdentity(
           room.localParticipant.identity,
         );
+        // When native Rust mic is active, real-time RMS/VAD directly drives local speaking state.
+        if (!nativeMicHandle) {
+          const localSpeaker = speakers.find(
+            (p) => normalizeParticipantIdentity(p.identity) === localId,
+          );
+          const localIsSpeaking =
+            Boolean(localSpeaker) && !browserMuted && !browserDeafened;
+          store.setLocalSpeaking(localIsSpeaking);
+          setMicRms(
+            localIsSpeaking
+              ? Math.max(0.28, Math.min(1, localSpeaker?.audioLevel || 0.35))
+              : 0,
+          );
+        }
         for (const peerId of Object.keys(store.peers)) {
           if (peerId !== localId) {
             store.setPeerSpeaking(peerId, speakerIds.has(peerId));
@@ -1002,6 +1673,7 @@ export function createBrowserLiveKitTransport(): VoiceTransportAdapter {
       room.on(RoomEvent.Reconnected, () => {
         if (activeRoom !== room) return;
         updateSnapshot({ connected: true });
+        syncRemoteVideoEnabledState();
         if (!localMicTrack && lastRequestedMicOpts) {
           void createAndPublishBrowserMic(room, lastRequestedMicOpts).catch(
             () => {},
@@ -1014,9 +1686,13 @@ export function createBrowserLiveKitTransport(): VoiceTransportAdapter {
           const expectedChannelId = useVoiceStore.getState().activeVoiceChannelId;
           activeRoomName = null;
           setMicRms(0);
-          updateSnapshot({ connected: false, localScreenVideoTrack: null });
-          // Se desconectou inesperadamente enquanto ainda estamos em call, solicita
-          // automaticamente novo token LiveKit ao servidor de sinalização para restaurar o áudio.
+          setMicVad(0);
+          useVoiceStore.getState().setLocalSpeaking(false);
+          updateSnapshot({
+            connected: false,
+            localScreenVideoTrack: null,
+            connectionQuality: "lost",
+          });
           if (expectedChannelId) {
             setTimeout(() => {
               const vs = useVoiceStore.getState();
@@ -1060,19 +1736,33 @@ export function createBrowserLiveKitTransport(): VoiceTransportAdapter {
       await room.startAudio().catch(() => {});
       if (myJoinSeq !== joinSessionSeq || activeRoom !== room) return;
 
+      if (isTauriRuntime()) {
+        await setPushToTalkConfig({
+          vkCode: browserPttKey,
+          inVoiceCall: true,
+        }).catch(() => {});
+      }
+
+      const ctxBlocked =
+        hasActiveWebAudioConsumer() &&
+        getSharedAudioContext()?.state === "suspended";
       updateSnapshot({
         connected: true,
         remoteParticipantIds: collectRemoteParticipantIds(),
-        audioPlaybackBlocked:
-          !room.canPlaybackAudio || playbackAudioCtx?.state === "suspended",
+        audioPlaybackBlocked: !room.canPlaybackAudio || ctxBlocked,
         micNotice: null,
+        connectionQuality: mapConnectionQuality(
+          room.localParticipant.connectionQuality,
+        ),
       });
 
       try {
         await createAndPublishBrowserMic(room, {
           deviceId: micDeviceId,
           label: micDeviceLabel,
-          rnnoiseEnabled: browserRnnoiseEnabled,
+          noiseSuppressionMode: browserNoiseMode,
+          vadGateThreshold: browserVadThreshold,
+          inputGain: browserInputGain,
         });
       } catch (err) {
         if (
@@ -1101,12 +1791,24 @@ export function createBrowserLiveKitTransport(): VoiceTransportAdapter {
       await cleanupRoom();
     },
 
-    setMicDevice: async ({ deviceId, label, rnnoiseEnabled }) => {
-      if (typeof rnnoiseEnabled === "boolean") {
-        browserRnnoiseEnabled = rnnoiseEnabled;
+    setMicDevice: async ({
+      deviceId,
+      label,
+      rnnoiseEnabled,
+      noiseSuppressionMode,
+      vadGateThreshold,
+      inputGain,
+    }) => {
+      if (noiseSuppressionMode) {
+        browserNoiseMode = noiseSuppressionMode;
+      } else if (typeof rnnoiseEnabled === "boolean") {
+        browserNoiseMode = rnnoiseEnabled ? "native_rnnoise" : "off";
       }
-      if (browserRnnoiseEnabled) {
-        preloadWebRnnoise();
+      if (typeof vadGateThreshold === "number") {
+        browserVadThreshold = vadGateThreshold;
+      }
+      if (typeof inputGain === "number") {
+        browserInputGain = inputGain;
       }
       if (!activeRoom || activeRoom.state !== ConnectionState.Connected) {
         return;
@@ -1114,11 +1816,26 @@ export function createBrowserLiveKitTransport(): VoiceTransportAdapter {
       await createAndPublishBrowserMic(activeRoom, {
         deviceId,
         label,
-        rnnoiseEnabled: browserRnnoiseEnabled,
+        noiseSuppressionMode: browserNoiseMode,
+        vadGateThreshold: browserVadThreshold,
+        inputGain: browserInputGain,
       });
     },
 
-    setVoiceControls: async ({ muted, deafened, rnnoiseEnabled }) => {
+    setOutputDevice: async (deviceId) => {
+      await setSharedAudioOutputSink(deviceId);
+    },
+
+    setVoiceControls: async ({
+      muted,
+      deafened,
+      rnnoiseEnabled,
+      noiseSuppressionMode,
+      vadGateThreshold,
+      inputGain,
+    }) => {
+      const prevNoiseMode = browserNoiseMode;
+
       if (typeof deafened === "boolean") {
         browserDeafened = deafened;
         if (deafened) {
@@ -1131,15 +1848,83 @@ export function createBrowserLiveKitTransport(): VoiceTransportAdapter {
         browserMuted = muted;
       }
 
-      if (typeof rnnoiseEnabled === "boolean") {
-        browserRnnoiseEnabled = rnnoiseEnabled;
-        if (localMicTrack) {
-          await applyRnnoiseToLocalMic(localMicTrack, rnnoiseEnabled);
-        }
+      if (noiseSuppressionMode) {
+        browserNoiseMode = noiseSuppressionMode;
+      } else if (typeof rnnoiseEnabled === "boolean") {
+        browserNoiseMode = rnnoiseEnabled ? "native_rnnoise" : "off";
       }
 
-      if (localMicTrack) {
-        if (browserMuted || browserDeafened) {
+      if (typeof vadGateThreshold === "number") {
+        browserVadThreshold = vadGateThreshold;
+      }
+      if (typeof inputGain === "number") {
+        browserInputGain = inputGain;
+      }
+
+      if (isTauriRuntime()) {
+        await updateNativeMicControls({
+          muted: browserMuted,
+          deafened: browserDeafened,
+          rnnoiseEnabled: browserNoiseMode === "native_rnnoise",
+          vadGateThreshold: browserVadThreshold,
+          inputGain: browserInputGain,
+        }).catch(() => {});
+      }
+
+      // If noise suppression mode changed while connected (e.g. switching between
+      // Native Rust RNNoise <-> WebRTC AEC <-> Raw 48kHz), re-publish mic seamlessly.
+      if (
+        browserNoiseMode !== prevNoiseMode &&
+        activeRoom &&
+        activeRoom.state === ConnectionState.Connected &&
+        lastRequestedMicOpts
+      ) {
+        await createAndPublishBrowserMic(activeRoom, {
+          ...lastRequestedMicOpts,
+          noiseSuppressionMode: browserNoiseMode,
+          vadGateThreshold: browserVadThreshold,
+          inputGain: browserInputGain,
+        }).catch(() => {});
+        return;
+      }
+
+      if (localMicTrack && !nativeMicHandle) {
+        const shouldMute =
+          browserMuted ||
+          browserDeafened ||
+          (browserPttKey !== null && !browserPttPressed);
+        if (shouldMute) {
+          setMicRms(0);
+          await localMicTrack.mute().catch(() => {});
+        } else {
+          await localMicTrack.unmute().catch(() => {});
+        }
+      } else if (browserMuted || browserDeafened) {
+        setMicRms(0);
+        setMicVad(0);
+      }
+    },
+
+    setPushToTalkKey: async (vkCode) => {
+      browserPttKey = vkCode;
+      if (vkCode === null) {
+        browserPttPressed = false;
+        updateSnapshot({ pttActive: false });
+      }
+      if (isTauriRuntime()) {
+        await setPushToTalkConfig({
+          vkCode,
+          inVoiceCall: Boolean(
+            activeRoom && activeRoom.state === ConnectionState.Connected,
+          ),
+        }).catch(() => {});
+      }
+      if (localMicTrack && !nativeMicHandle) {
+        const shouldMute =
+          browserMuted ||
+          browserDeafened ||
+          (browserPttKey !== null && !browserPttPressed);
+        if (shouldMute) {
           await localMicTrack.mute().catch(() => {});
         } else {
           await localMicTrack.unmute().catch(() => {});
@@ -1147,37 +1932,40 @@ export function createBrowserLiveKitTransport(): VoiceTransportAdapter {
       }
     },
 
-    setPushToTalkKey: async () => {
-      // Global low-level keyboard PTT only runs in native Tauri runtime
+    startWindowShare: async ({
+      pid,
+      targetFps,
+      shareAudio = true,
+      preset,
+      audioMode,
+    }) => {
+      await startBrowserScreenShare({
+        pid,
+        targetFps,
+        shareAudio,
+        preset,
+        audioMode,
+      });
     },
 
-    startWindowShare: async ({ targetFps = 60, shareAudio = true }) => {
-      await startBrowserScreenShare({ targetFps, shareAudio });
+    switchWindowShareAudio: async ({ audioMode, pid }) => {
+      if (!isTauriRuntime()) return;
+      await startDesktopWasapiScreenAudio({ audioMode, pid });
     },
 
     stopWindowShare: async () => {
-      if (activeRoom) {
-        for (const track of localScreenTracks) {
-          await activeRoom.localParticipant
-            .unpublishTrack(track)
-            .catch(() => {});
-          track.stop();
-        }
-      } else {
-        for (const track of localScreenTracks) {
-          track.stop();
-        }
-      }
-      localScreenTracks = [];
-      updateSnapshot({ localScreenVideoTrack: null });
+      await teardownAllScreenTracks();
     },
 
     playEntrySound: async (url, volume) => {
       if (browserDeafened || typeof Audio === "undefined") return;
       const clampedVol = Math.max(0, Math.min(2, volume));
-      const ctx = ensurePlaybackAudioContext();
+      const ctx = getSharedAudioContext();
       if (ctx && clampedVol > 1) {
         try {
+          if (ctx.state === "suspended") {
+            await ctx.resume().catch(() => {});
+          }
           const resp = await fetch(url);
           const buf = await resp.arrayBuffer();
           const decoded = await ctx.decodeAudioData(buf);
@@ -1193,7 +1981,11 @@ export function createBrowserLiveKitTransport(): VoiceTransportAdapter {
           // Fallback to standard HTMLAudioElement if CORS blocks fetch
         }
       }
-      const audio = new Audio(url);
+      const audio = new Audio(url) as SinkAwareAudioElement;
+      const sinkId = getCurrentAudioOutputSinkId();
+      if (sinkId && typeof audio.setSinkId === "function") {
+        void audio.setSinkId(sinkId).catch(() => {});
+      }
       audio.volume = Math.max(0, Math.min(1, clampedVol));
       await audio.play().catch(() => {});
     },

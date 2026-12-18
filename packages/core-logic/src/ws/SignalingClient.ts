@@ -171,6 +171,7 @@ export class SignalingClient {
     this.socket = ws;
 
     ws.onopen = () => {
+      if (this.socket !== ws) return;
       this.reconnectAttempt = 0;
       this.setStatus("connected");
       this.startHeartbeat();
@@ -192,10 +193,12 @@ export class SignalingClient {
     };
 
     ws.onmessage = (event: MessageEvent<string>) => {
+      if (this.socket !== ws) return;
       this.handleRawMessage(event.data);
     };
 
     ws.onerror = () => {
+      if (this.socket !== ws) return;
       this.emit("error", {
         code: "InternalError",
         message: `WebSocket transport error (${this.url})`,
@@ -204,6 +207,7 @@ export class SignalingClient {
     };
 
     ws.onclose = () => {
+      if (this.socket !== ws) return;
       this.stopHeartbeat();
       this.socket = null;
 

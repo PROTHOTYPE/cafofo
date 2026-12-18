@@ -1,16 +1,20 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Popover from "@radix-ui/react-popover";
 import * as Slider from "@radix-ui/react-slider";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import {
+  SCREEN_SHARE_PRESETS,
   useAuthStore,
   useFriendsStore,
   useMusicStore,
   usePresenceStore,
   useServerStore,
   useVoiceStore,
+  type NoiseSuppressionMode,
   type PeerState,
+  type ScreenAudioMode,
+  type ScreenSharePresetId,
   type ServerMemberWithProfile,
   type ServerRoleRow,
 } from "@cafofo/core-logic";
@@ -38,28 +42,42 @@ import {
   Settings2,
   Sparkles,
   Users,
+  Volume2,
+  VolumeX,
+  Wifi,
   X,
 } from "lucide-react";
 import {
   canBrowserScreenShare,
+  getVoiceConnectionStats,
   listBrowserAudioInputs,
   retryBrowserMicPublish,
+  setRemoteVideoPaused,
+  startLocalMicTest,
+  stopLocalMicTest,
   unlockBrowserAudioPlayback,
   useBrowserMicRms,
+  useBrowserMicVad,
   useBrowserRemoteMedia,
+  type VoiceConnectionQuality,
+  type VoiceConnectionStats,
 } from "../lib/livekitBrowser";
+import {
+  listBrowserAudioOutputs,
+  supportsAudioOutputSelection,
+} from "../lib/sharedAudioContext";
 import {
   playVoiceJoinSound,
   useSystemSoundVolume,
 } from "../lib/soundEffects";
 import {
-  getAudioStatus,
+  isTauriRuntime,
   listAudioInputDevices,
   listCaptureWindows,
   type AudioDeviceInfo,
-  type AudioStatus,
   type WindowInfo,
 } from "../lib/tauri";
+import { useLowSpecMode, useWindowActive } from "../lib/lowSpecMode";
 import { useTextScramble } from "../lib/useTextScramble";
 import { Modal } from "./Modal";
 import { MusicBotPanel } from "./MusicBotPanel";
@@ -78,10 +96,221 @@ const PTT_PRESETS: Array<{
   { label: "Left Ctrl", shortLabel: "L-CTRL", vk: 0xa2 },
 ];
 
+const NOISE_MODE_OPTIONS: Array<{
+  id: NoiseSuppressionMode;
+  label: string;
+  desktopHint: string;
+  webHint: string;
+}> = [
+  {
+    id: "native_rnnoise",
+    label: "Neural Rust",
+    desktopHint: "RNNoise nativo (<1% CPU) — ideal para headsets",
+    webHint: "RNNoise WASM sob demanda",
+  },
+  {
+    id: "webrtc_aec",
+    label: "WebRTC + Eco",
+    desktopHint: "Cancelamento de eco C++ — ideal para caixas de som",
+    webHint: "WebRTC AEC + NS nativo do navegador",
+  },
+  {
+    id: "off",
+    label: "Bruto",
+    desktopHint: "48kHz sem filtros (interface/NVIDIA Broadcast)",
+    webHint: "48kHz sem filtros",
+  },
+];
+
+const SCREEN_PRESET_ORDER: ScreenSharePresetId[] = [
+  "720p30",
+  "720p60",
+  "1080p30",
+  "1080p60",
+  "1440p60",
+];
+
 const EQ_MULTIPLIERS = [0.45, 0.75, 1.0, 0.65, 0.9, 0.55, 0.95, 0.7, 0.5, 0.8];
 
 const EMPTY_MEMBERS: ServerMemberWithProfile[] = [];
 const EMPTY_ROLES: ServerRoleRow[] = [];
+
+/**
+ * Isolated equalizer component — the ONLY subscriber to `useBrowserMicRms()`
+ * so real-time audio meter ticks never re-render the rest of VoiceControlsPanel.
+ */
+const VoiceEqualizerBar = memo(function VoiceEqualizerBar({
+  muted,
+  active,
+}: {
+  muted: boolean;
+  active: boolean;
+}) {
+  const rms = useBrowserMicRms();
+  const rmsBase = muted
+    ? 0.05
+    : active
+      ? Math.min(1, Math.max(0.1, rms * 3.4))
+      : 0.06;
+
+  return (
+    <div
+      className="h-9 sm:h-8 px-1.5 sm:px-2.5 rounded-lg bg-[#09090B] hairline-box flex items-end gap-[2px] sm:gap-[3px] py-1.5 shrink-0"
+      title="Medidor de voz em tempo real"
+    >
+      {EQ_MULTIPLIERS.map((mult, idx) => {
+        const barHeight = Math.max(
+          16,
+          Math.min(100, Math.round(rmsBase * mult * 100)),
+        );
+        const isHot = !muted && barHeight > 45;
+        return (
+          <span
+            key={idx}
+            className={`w-[2.5px] sm:w-[3px] rounded-full transition-all duration-100 ${
+              idx >= 6 ? "hidden sm:block" : ""
+            }`}
+            style={{
+              height: `${barHeight}%`,
+              backgroundColor: muted
+                ? "#52525B"
+                : isHot
+                  ? "#B91C1C"
+                  : "rgba(255, 255, 255, 0.28)",
+            }}
+          />
+        );
+      })}
+    </div>
+  );
+});
+
+/**
+ * Live RMS + Neural VAD meter displayed ONLY while the Audio Settings popover is open.
+ */
+const MicCalibrationMeter = memo(function MicCalibrationMeter({
+  vadThreshold,
+}: {
+  vadThreshold: number;
+}) {
+  const rms = useBrowserMicRms();
+  const vad = useBrowserMicVad();
+  const rmsPct = Math.min(100, Math.round(rms * 350));
+  const vadPct = Math.min(100, Math.round(vad * 100));
+  const thresholdPct = Math.min(95, Math.round(vadThreshold * 100));
+
+  return (
+    <div className="space-y-1.5 p-2 rounded-lg bg-[#09090B] hairline-box">
+      <div className="flex items-center justify-between font-mono text-[10px]">
+        <span className="text-[#A1A1AA]">NÍVEL / VAD NEURAL</span>
+        <span className={vad >= vadThreshold ? "text-emerald-400" : "text-[#71717A]"}>
+          VAD {vadPct}%
+        </span>
+      </div>
+      <div className="relative h-2 rounded-full bg-[#16161C] overflow-hidden">
+        <div
+          className="h-full rounded-full transition-[width] duration-75"
+          style={{
+            width: `${Math.max(rmsPct, vadPct)}%`,
+            backgroundColor: vad >= vadThreshold ? "#10B981" : "#B91C1C",
+          }}
+        />
+        {thresholdPct > 1 && (
+          <div
+            className="absolute top-0 bottom-0 w-0.5 bg-[#FAFAFA]/85"
+            style={{ left: `${thresholdPct}%` }}
+            title={`Limiar do Noise Gate: ${thresholdPct}%`}
+          />
+        )}
+      </div>
+    </div>
+  );
+});
+
+/**
+ * On-demand connection quality + RTT/loss stats badge (zero background timer).
+ */
+const VoiceConnectionBadge = memo(function VoiceConnectionBadge({
+  quality,
+  connected,
+}: {
+  quality: VoiceConnectionQuality;
+  connected: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const [stats, setStats] = useState<VoiceConnectionStats | null>(null);
+
+  useEffect(() => {
+    if (!open || !connected) return;
+    let cancelled = false;
+    const poll = () => {
+      void getVoiceConnectionStats().then((res) => {
+        if (!cancelled) setStats(res);
+      });
+    };
+    poll();
+    const id = setInterval(poll, 2000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [open, connected]);
+
+  if (!connected) return null;
+
+  const colorClass =
+    quality === "excellent" || quality === "good"
+      ? "text-emerald-400"
+      : quality === "poor"
+        ? "text-amber-400"
+        : quality === "lost"
+          ? "text-[#F87171]"
+          : "text-[#A1A1AA]";
+
+  return (
+    <Popover.Root open={open} onOpenChange={setOpen}>
+      <Popover.Trigger asChild>
+        <button
+          type="button"
+          className="px-1.5 py-0.5 rounded bg-[#09090B] hover:bg-[#16161C] hairline-box flex items-center gap-1 font-mono text-[10px] transition-colors shrink-0"
+          title="Ver latência (ping) e qualidade da conexão"
+        >
+          <Wifi className={`w-3 h-3 ${colorClass}`} strokeWidth={1.75} />
+          {stats?.rttMs !== null && stats?.rttMs !== undefined && (
+            <span className={colorClass}>{stats.rttMs}ms</span>
+          )}
+        </button>
+      </Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Content
+          side="top"
+          align="start"
+          sideOffset={8}
+          className="w-52 rounded-xl bg-[#101014]/95 border border-white/10 p-3 shadow-2xl z-[80] text-[11px] font-mono text-[#FAFAFA] space-y-1.5 animate-popover-in"
+        >
+          <div className="flex items-center justify-between text-[#A1A1AA]">
+            <span>CONEXÃO VOZ</span>
+            <span className={colorClass}>{quality.toUpperCase()}</span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-[#71717A]">Ping (RTT)</span>
+            <span>{stats?.rttMs != null ? `${stats.rttMs} ms` : "—"}</span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-[#71717A]">Perda pacotes</span>
+            <span>
+              {stats?.packetLossPct != null ? `${stats.packetLossPct}%` : "0%"}
+            </span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-[#71717A]">Codec</span>
+            <span>{stats?.audioCodec ?? "OPUS"}</span>
+          </div>
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>
+  );
+});
 
 export interface VoiceControlsPanelProps {
   chatCollapsed?: boolean;
@@ -135,12 +364,18 @@ export function VoiceControlsPanel({
   const deafened = useVoiceStore((s) => s.deafened);
   const speaking = useVoiceStore((s) => s.speaking);
   const rnnoiseEnabled = useVoiceStore((s) => s.rnnoiseEnabled);
+  const noiseSuppressionMode = useVoiceStore((s) => s.noiseSuppressionMode);
+  const vadGateThreshold = useVoiceStore((s) => s.vadGateThreshold);
+  const inputGain = useVoiceStore((s) => s.inputGain);
   const onlineByServer = usePresenceStore((s) => s.onlineByServer);
+  const currentGame = usePresenceStore((s) => s.currentGame);
   const friendsProfileCache = useFriendsStore((s) => s.profileCache);
   const musicCurrent = useMusicStore((s) => s.current);
   const musicIsPlaying = useMusicStore((s) => s.isPlaying);
   const pttKey = useVoiceStore((s) => s.pttKey);
   const selectedMicDeviceId = useVoiceStore((s) => s.selectedMicDeviceId);
+  const selectedOutputDeviceId = useVoiceStore((s) => s.selectedOutputDeviceId);
+  const screenSharePreset = useVoiceStore((s) => s.screenSharePreset);
   const sharingWindow = useVoiceStore((s) => s.sharingWindow);
   const userVolumes = useVoiceStore((s) => s.userVolumes);
   const screenVolumes = useVoiceStore((s) => s.screenVolumes);
@@ -150,30 +385,66 @@ export function VoiceControlsPanel({
   const toggleMute = useVoiceStore((s) => s.toggleMute);
   const toggleDeafen = useVoiceStore((s) => s.toggleDeafen);
   const toggleRnnoise = useVoiceStore((s) => s.toggleRnnoise);
+  const setNoiseSuppressionMode = useVoiceStore((s) => s.setNoiseSuppressionMode);
+  const setVadGateThreshold = useVoiceStore((s) => s.setVadGateThreshold);
+  const setInputGain = useVoiceStore((s) => s.setInputGain);
   const setSelectedMicDeviceId = useVoiceStore((s) => s.setSelectedMicDeviceId);
+  const setSelectedOutputDeviceId = useVoiceStore(
+    (s) => s.setSelectedOutputDeviceId,
+  );
+  const setScreenSharePreset = useVoiceStore((s) => s.setScreenSharePreset);
   const setPushToTalkKey = useVoiceStore((s) => s.setPushToTalkKey);
   const startWindowShare = useVoiceStore((s) => s.startWindowShare);
+  const switchWindowShareAudio = useVoiceStore((s) => s.switchWindowShareAudio);
   const stopWindowShare = useVoiceStore((s) => s.stopWindowShare);
   const setUserVolume = useVoiceStore((s) => s.setUserVolume);
   const setScreenVolume = useVoiceStore((s) => s.setScreenVolume);
 
   const browserMedia = useBrowserRemoteMedia();
-  const browserMicRms = useBrowserMicRms();
-  // Voz/mídia unificada no motor LiveKit WebRTC (WebView2 no Desktop + Browser na Web)
-  const isTauri = false;
+  const isDesktop = isTauriRuntime();
   const browserScreenShareSupported = canBrowserScreenShare();
+  const outputSelectionSupported = supportsAudioOutputSelection();
   const [systemSoundVolume, setSystemSoundVolume] = useSystemSoundVolume();
+  const [lowSpecMode, setLowSpecMode] = useLowSpecMode();
+  const windowActive = useWindowActive();
 
   const [devices, setDevices] = useState<AudioDeviceInfo[]>([]);
+  const [outputDevices, setOutputDevices] = useState<
+    Array<{ id: string; name: string }>
+  >([]);
   const [windows, setWindows] = useState<WindowInfo[]>([]);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [audioSwitchOpen, setAudioSwitchOpen] = useState(false);
   const [settingsPopoverOpen, setSettingsPopoverOpen] = useState(false);
-  const [shareAudio, setShareAudio] = useState(true);
-  const [targetFps, setTargetFps] = useState<30 | 60>(60);
-  const [audioStatus, setAudioStatus] = useState<AudioStatus | null>(null);
+  const [selectedAudioMode, setSelectedAudioMode] = useState<ScreenAudioMode>(
+    isDesktop ? "exclude_self" : "exclude_self",
+  );
+  const [selectedAudioWindow, setSelectedAudioWindow] =
+    useState<WindowInfo | null>(null);
   const [pinnedUserId, setPinnedUserId] = useState<string | null>(null);
   const [stageExpanded, setStageExpanded] = useState(true);
   const [layoutResetNotice, setLayoutResetNotice] = useState(false);
+
+  const showVoiceStage = Boolean(
+    activeVoiceChannelName &&
+      (stageExpanded || chatCollapsed),
+  );
+
+  // Automatically pause remote video RTP decoding when user collapses the voice stage!
+  useEffect(() => {
+    const shouldPause = Boolean(activeVoiceChannelName && !showVoiceStage);
+    setRemoteVideoPaused("stage_collapsed", shouldPause);
+    return () => {
+      setRemoteVideoPaused("stage_collapsed", false);
+    };
+  }, [activeVoiceChannelName, showVoiceStage]);
+
+  // Stop local mic test whenever the settings popover closes
+  useEffect(() => {
+    if (!settingsPopoverOpen && browserMedia.micTesting) {
+      void stopLocalMicTest();
+    }
+  }, [settingsPopoverOpen, browserMedia.micTesting]);
 
   const handleResetLayout = () => {
     if (typeof document !== "undefined" && document.fullscreenElement) {
@@ -182,6 +453,7 @@ export function VoiceControlsPanel({
     setPinnedUserId(null);
     setStageExpanded(true);
     setPickerOpen(false);
+    setAudioSwitchOpen(false);
     setSettingsPopoverOpen(false);
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("cafofo:reset-layout"));
@@ -192,28 +464,35 @@ export function VoiceControlsPanel({
 
   useEffect(() => {
     const refreshDevices = () => {
-      if (isTauri) {
-        void listAudioInputDevices().then(setDevices).catch(() => {});
-        return;
+      if (isDesktop && noiseSuppressionMode === "native_rnnoise") {
+        void listAudioInputDevices()
+          .then(setDevices)
+          .catch(() => {});
+      } else {
+        void listBrowserAudioInputs()
+          .then((list) =>
+            setDevices(
+              list.map((d, idx) => ({
+                id: d.id,
+                name: d.name,
+                direction: "Input",
+                is_default: idx === 0,
+                sample_rate: 48000,
+                channels: 1,
+              })),
+            ),
+          )
+          .catch(() => {});
       }
-      void listBrowserAudioInputs()
-        .then((list) =>
-          setDevices(
-            list.map((d, idx) => ({
-              id: d.id,
-              name: d.name,
-              direction: "Input",
-              is_default: idx === 0,
-              sample_rate: 48000,
-              channels: 1,
-            })),
-          ),
-        )
-        .catch(() => {});
+      if (outputSelectionSupported) {
+        void listBrowserAudioOutputs()
+          .then(setOutputDevices)
+          .catch(() => {});
+      }
     };
 
     refreshDevices();
-    if (!isTauri && typeof navigator !== "undefined" && navigator.mediaDevices) {
+    if (typeof navigator !== "undefined" && navigator.mediaDevices) {
       navigator.mediaDevices.addEventListener?.("devicechange", refreshDevices);
       return () => {
         navigator.mediaDevices.removeEventListener?.(
@@ -222,49 +501,87 @@ export function VoiceControlsPanel({
         );
       };
     }
-  }, [isTauri, browserMedia.connected, settingsPopoverOpen]);
+  }, [
+    isDesktop,
+    noiseSuppressionMode,
+    outputSelectionSupported,
+    browserMedia.connected,
+    settingsPopoverOpen,
+  ]);
 
-  useEffect(() => {
-    if (!isTauri || !activeVoiceChannelName) {
-      setAudioStatus(null);
-      return;
-    }
-    const timer = setInterval(() => {
-      void getAudioStatus()
-        .then((status) => {
-          setAudioStatus(status);
-          const isTalking =
-            !status.muted &&
-            !status.deafened &&
-            (status.vad_probability > 0.45 || status.rms_level > 0.025);
-          useVoiceStore.getState().setLocalSpeaking(isTalking);
-        })
-        .catch(() => {});
-    }, 180);
-    return () => {
-      clearInterval(timer);
-      useVoiceStore.getState().setLocalSpeaking(false);
-    };
-  }, [isTauri, activeVoiceChannelName]);
+  const sortWindowsWithActiveGameFirst = (list: WindowInfo[]): WindowInfo[] => {
+    const activeGameProc = currentGame?.process_name?.toLowerCase() ?? "";
+    const activeGameName = currentGame?.game_name?.toLowerCase() ?? "";
+    return [...list].sort((a, b) => {
+      const aMatch =
+        (activeGameProc && a.process_name.toLowerCase() === activeGameProc) ||
+        (activeGameName && a.title.toLowerCase().includes(activeGameName));
+      const bMatch =
+        (activeGameProc && b.process_name.toLowerCase() === activeGameProc) ||
+        (activeGameName && b.title.toLowerCase().includes(activeGameName));
+      if (aMatch && !bMatch) return -1;
+      if (!aMatch && bMatch) return 1;
+      return a.title.localeCompare(b.title);
+    });
+  };
 
   const openWindowPicker = async () => {
-    if (isTauri) {
-      const list = await listCaptureWindows();
-      setWindows(list);
+    if (isDesktop) {
+      const list = await listCaptureWindows().catch(() => []);
+      const sorted = sortWindowsWithActiveGameFirst(list);
+      setWindows(sorted);
+      // Pre-select active detected game if present so 1-click game streaming is effortless
+      const activeGameProc = currentGame?.process_name?.toLowerCase();
+      const matchedGameWin = activeGameProc
+        ? sorted.find((w) => w.process_name.toLowerCase() === activeGameProc)
+        : null;
+      if (matchedGameWin) {
+        setSelectedAudioMode("include_pid");
+        setSelectedAudioWindow(matchedGameWin);
+      } else {
+        setSelectedAudioMode("exclude_self");
+        setSelectedAudioWindow(null);
+      }
       setPickerOpen(true);
       return;
     }
     if (browserScreenShareSupported) {
-      try {
-        await startWindowShare({
-          hwnd: Date.now(),
-          pid: 0,
-          title: "Transmissão Web",
-          targetFps: 60,
-          shareAudio: true,
-        });
-      } catch {
-        // Usuário cancelou ou bloqueou a seleção de tela no navegador
+      setPickerOpen(true);
+    }
+  };
+
+  const handleConfirmScreenShare = async () => {
+    const spec = SCREEN_SHARE_PRESETS[screenSharePreset];
+    const effectiveMode: ScreenAudioMode =
+      selectedAudioMode === "include_pid" && !selectedAudioWindow
+        ? "exclude_self"
+        : selectedAudioMode;
+    const title =
+      effectiveMode === "include_pid" && selectedAudioWindow
+        ? selectedAudioWindow.title
+        : isDesktop
+          ? `Tela (${spec.label})`
+          : "Transmissão Web";
+
+    setPickerOpen(false);
+    try {
+      await startWindowShare({
+        hwnd: selectedAudioWindow?.hwnd ?? Date.now(),
+        pid:
+          effectiveMode === "include_pid"
+            ? (selectedAudioWindow?.pid ?? 0)
+            : 0,
+        title,
+        targetFps: spec.fps,
+        shareAudio: effectiveMode !== "none",
+        preset: screenSharePreset,
+        audioMode: effectiveMode,
+      });
+    } catch (err) {
+      const name = err instanceof Error ? err.name : "";
+      if (name !== "NotAllowedError" && name !== "AbortError") {
+        const msg = err instanceof Error ? err.message : String(err);
+        useVoiceStore.setState({ error: msg });
       }
     }
   };
@@ -275,8 +592,8 @@ export function VoiceControlsPanel({
       byId.set(p.user_id, p);
     }
 
-    // Always guarantee local user is present while connected to a voice channel
     if (activeVoiceChannelId && selfUserId && !byId.has(selfUserId)) {
+      const spec = SCREEN_SHARE_PRESETS[sharingWindow?.preset ?? screenSharePreset];
       byId.set(selfUserId, {
         user_id: selfUserId,
         display_name:
@@ -293,16 +610,15 @@ export function VoiceControlsPanel({
               user_id: selfUserId,
               stream_id: `win-${sharingWindow.hwnd}`,
               source_title: sharingWindow.title,
-              width: 1920,
-              height: 1080,
-              fps: 60,
-              has_audio: true,
+              width: spec.width,
+              height: spec.height,
+              fps: spec.fps,
+              has_audio: sharingWindow.audioMode !== "none",
             }
           : null,
       });
     }
 
-    // Ground truth from LiveKit: NEVER drop a remote peer whose voice or video is actively connected
     if (activeVoiceChannelId) {
       const serverOnline = activeServerId
         ? (onlineByServer[activeServerId] ?? {})
@@ -383,6 +699,7 @@ export function VoiceControlsPanel({
     speaking,
     rnnoiseEnabled,
     sharingWindow,
+    screenSharePreset,
     pinnedUserId,
     browserMedia.remoteParticipantIds,
     browserMedia.remoteVideoByUser,
@@ -417,30 +734,31 @@ export function VoiceControlsPanel({
     480,
   );
 
-  const rmsBase = muted
-    ? 0.05
-    : audioStatus
-      ? Math.min(
-          1,
-          Math.max(
-            0.08,
-            audioStatus.rms_level * 3.2 + audioStatus.vad_probability * 0.35,
-          ),
-        )
-      : !isTauri && activeVoiceChannelName
-        ? Math.min(1, Math.max(0.1, browserMicRms * 3.2))
-        : activeVoiceChannelName
-          ? 0.22
-          : 0.06;
-
   const activePttPreset =
     PTT_PRESETS.find((p) => p.vk === pttKey) ?? PTT_PRESETS[0];
 
-  const showVoiceStage = Boolean(
-    activeVoiceChannelName &&
-      peerList.length > 0 &&
-      (stageExpanded || chatCollapsed),
-  );
+  const telemetryNoiseLabel = browserMedia.nativeRnnoiseActive
+    ? "RUST RNNOISE"
+    : browserMedia.webRnnoiseActive
+      ? "RNNOISE WASM"
+      : noiseSuppressionMode === "webrtc_aec"
+        ? "WEBRTC AEC"
+        : noiseSuppressionMode === "native_rnnoise"
+          ? isDesktop
+            ? "RUST RNNOISE"
+            : "WEBRTC NS"
+          : "48kHz RAW";
+
+  const loopbackLabel =
+    browserMedia.loopbackMode === "ProcessTreeIsolated"
+      ? "WASAPI ISOLADO"
+      : browserMedia.loopbackMode === "ProcessTreeExcluded"
+        ? "WASAPI SEM ECO"
+        : browserMedia.loopbackMode === "StandardSystemFallback"
+          ? "LOOPBACK PC"
+          : null;
+
+  const canShowStagePanel = showVoiceStage && peerList.length > 0;
 
   return (
     <Tooltip.Provider delayDuration={180}>
@@ -458,7 +776,7 @@ export function VoiceControlsPanel({
         )}
 
         {/* Palco Expandido quando Chat está Recolhido e sem Call Ativa */}
-        {chatCollapsed && !showVoiceStage && (
+        {chatCollapsed && !canShowStagePanel && (
           <div className="flex-1 min-h-0 flex flex-col bg-[#16161C] hairline-b animate-cyber-slide">
             <header className="h-14 px-3 sm:px-5 crimson-header-glow crimson-header-animated-border hairline-b flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
@@ -538,8 +856,8 @@ export function VoiceControlsPanel({
           </div>
         )}
 
-        {/* Palco de Voz & Grade de Transmissões Simultâneas (Embutido no Grid Principal) */}
-        {showVoiceStage && (
+        {/* Palco de Voz & Grade de Transmissões Simultâneas */}
+        {canShowStagePanel && (
           <div
             className={`relative w-full p-2.5 sm:p-3 bg-[#16161C] hairline-b flex flex-col gap-2.5 overflow-y-auto animate-cyber-slide ${
               chatCollapsed ? "flex-1 min-h-0" : "max-h-[42dvh]"
@@ -558,7 +876,7 @@ export function VoiceControlsPanel({
                   </button>
                 )}
                 <Radio
-                  className="w-3.5 h-3.5 text-[#EF4444] shrink-0 animate-pulse"
+                  className="w-3.5 h-3.5 text-[#EF4444] shrink-0"
                   strokeWidth={1.5}
                 />
                 <span className="font-semibold tracking-tight text-[#FAFAFA] truncate">
@@ -569,7 +887,7 @@ export function VoiceControlsPanel({
                 </span>
               </div>
               <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-                {!isTauri && browserMedia.audioPlaybackBlocked && (
+                {browserMedia.audioPlaybackBlocked && (
                   <button
                     type="button"
                     onClick={() => void unlockBrowserAudioPlayback()}
@@ -628,6 +946,7 @@ export function VoiceControlsPanel({
                     type="button"
                     onClick={() => setStageExpanded(false)}
                     className="min-h-[36px] px-2.5 py-1 rounded-lg bg-[#101014] hover:bg-[#1E1E26] hairline-box text-[11px] text-[#A1A1AA] hover:text-[#FAFAFA] flex items-center gap-1 transition-colors"
+                    title="Recolher palco (pausa decode de vídeo e economiza GPU)"
                   >
                     <Minimize2 className="w-3 h-3" strokeWidth={1.5} />
                     <span className="hidden sm:inline">Recolher</span>
@@ -698,6 +1017,11 @@ export function VoiceControlsPanel({
                     userVolume={vol}
                     streamVolume={streamVol}
                     remoteVideoTrack={remoteVideoTrack}
+                    selfPreviewAutoPaused={
+                      isSelfPeer &&
+                      Boolean(remoteVideoTrack) &&
+                      (lowSpecMode || !windowActive || Boolean(currentGame))
+                    }
                     onTogglePin={() =>
                       setPinnedUserId(isPinned ? null : peer.user_id)
                     }
@@ -714,7 +1038,6 @@ export function VoiceControlsPanel({
               if (pinnedPeer) {
                 return (
                   <div className="flex flex-col gap-3 w-full">
-                    {/* Card Fixado em 16:9 dedicado — nunca sobreposto pelos demais */}
                     <div
                       className="w-full aspect-video mx-auto shrink-0"
                       style={{
@@ -726,7 +1049,6 @@ export function VoiceControlsPanel({
                       {renderPeerCard(pinnedPeer, true)}
                     </div>
 
-                    {/* Demais participantes abaixo em grade 16:9 limpa */}
                     {unpinnedPeers.length > 0 && (
                       <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5 w-full shrink-0 items-start">
                         {unpinnedPeers.map((peer) => renderPeerCard(peer, false))}
@@ -755,39 +1077,14 @@ export function VoiceControlsPanel({
           </div>
         )}
 
-        {/* Barra Inferior Compacta de Controle de Voz & Equalizador Vertical */}
+        {/* Barra Inferior Compacta de Controle de Voz & Equalizador Isolado */}
         <div className="px-2.5 sm:px-3.5 py-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 min-w-0">
-          {/* Esquerda: Status + Equalizador em Barras Verticais + Telemetria Desktop */}
+          {/* Esquerda: Status + Equalizador + Telemetria + Ping */}
           <div className="flex items-center gap-2 xl:gap-3 min-w-[140px] flex-1 overflow-hidden">
-            {/* Medidor de Áudio em Barras Verticais Animadas */}
-            <div
-              className="h-9 sm:h-8 px-1.5 sm:px-2.5 rounded-lg bg-[#09090B] hairline-box flex items-end gap-[2px] sm:gap-[3px] py-1.5 shrink-0"
-              title="Medidor de voz em tempo real"
-            >
-              {EQ_MULTIPLIERS.map((mult, idx) => {
-                const barHeight = Math.max(
-                  16,
-                  Math.min(100, Math.round(rmsBase * mult * 100)),
-                );
-                const isHot = !muted && barHeight > 45;
-                return (
-                  <span
-                    key={idx}
-                    className={`w-[2.5px] sm:w-[3px] rounded-full transition-all duration-150 ${
-                      idx >= 6 ? "hidden sm:block" : ""
-                    }`}
-                    style={{
-                      height: `${barHeight}%`,
-                      backgroundColor: muted
-                        ? "#52525B"
-                        : isHot
-                          ? "#B91C1C"
-                          : "rgba(255, 255, 255, 0.28)",
-                    }}
-                  />
-                );
-              })}
-            </div>
+            <VoiceEqualizerBar
+              muted={muted || deafened}
+              active={Boolean(activeVoiceChannelName)}
+            />
 
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
@@ -804,6 +1101,10 @@ export function VoiceControlsPanel({
                 <span className="text-xs font-semibold text-[#FAFAFA] truncate">
                   {scrambledChannelStatus}
                 </span>
+                <VoiceConnectionBadge
+                  quality={browserMedia.connectionQuality}
+                  connected={browserMedia.connected}
+                />
                 {activeVoiceChannelName &&
                   !stageExpanded &&
                   peerList.length > 0 && (
@@ -822,42 +1123,38 @@ export function VoiceControlsPanel({
 
               {/* Telemetria em JetBrains Mono */}
               <div className="hidden xl:flex items-center gap-1.5 font-mono text-[10px] text-[#71717A] mt-0.5 whitespace-nowrap overflow-hidden">
-                <span className="truncate">
-                  {isTauri
-                    ? "48kHz OPUS"
-                    : browserMedia.webRnnoiseActive
-                      ? "RNNOISE WASM"
-                      : rnnoiseEnabled
-                        ? "WEBRTC NS"
-                        : "48kHz RAW"}
-                </span>
+                <span className="truncate">{telemetryNoiseLabel}</span>
                 <span className="shrink-0">•</span>
-                <span className="shrink-0">64kbps</span>
-                {audioStatus && (
+                <span className="shrink-0">48kHz OPUS</span>
+                {pttKey !== null && (
                   <>
                     <span className="shrink-0">•</span>
-                    <span className="text-[#A1A1AA] shrink-0">
-                      VAD {(audioStatus.vad_probability * 100).toFixed(0)}%
+                    <span
+                      className={
+                        browserMedia.pttActive
+                          ? "text-emerald-400 shrink-0"
+                          : "text-[#A1A1AA] shrink-0"
+                      }
+                    >
+                      PTT {browserMedia.pttActive ? "ON" : activePttPreset.shortLabel}
                     </span>
-                    {audioStatus.loopback_mode && (
-                      <>
-                        <span className="hidden 2xl:inline shrink-0">•</span>
-                        <span className="hidden 2xl:inline text-[#EF4444] truncate">
-                          {audioStatus.loopback_mode === "ProcessTreeIsolated"
-                            ? "WASAPI ISOLADO"
-                            : "LOOPBACK SISTEMA"}
-                        </span>
-                      </>
-                    )}
+                  </>
+                )}
+                {loopbackLabel && (
+                  <>
+                    <span className="hidden 2xl:inline shrink-0">•</span>
+                    <span className="hidden 2xl:inline text-[#EF4444] truncate">
+                      {loopbackLabel}
+                    </span>
                   </>
                 )}
               </div>
             </div>
           </div>
 
-          {/* Direita: Controles Adaptativos (ícones em telas 13"-16", labels completos em 24"+) */}
+          {/* Direita: Controles Adaptativos */}
           <div className="flex flex-wrap items-center justify-end gap-1 xl:gap-1.5 shrink-0 max-w-full">
-            {!isTauri && browserMedia.audioPlaybackBlocked && (
+            {browserMedia.audioPlaybackBlocked && (
               <button
                 type="button"
                 onClick={() => void unlockBrowserAudioPlayback()}
@@ -867,7 +1164,7 @@ export function VoiceControlsPanel({
               </button>
             )}
 
-            {/* Popover Rápido do Bot de Música (acessível também em Calls 1:1 e Mobile) */}
+            {/* Popover Rápido do Bot de Música */}
             {activeVoiceChannelName && (
               <Popover.Root>
                 <Popover.Trigger asChild>
@@ -912,7 +1209,7 @@ export function VoiceControlsPanel({
               </Popover.Root>
             )}
 
-            {/* Toggle Supressor de Ruídos (RNNoise nativo no Tauri / RNNoise WASM no Navegador) */}
+            {/* Toggle Rápido Supressor de Ruídos */}
             <Tooltip.Root>
               <Tooltip.Trigger asChild>
                 <button
@@ -931,7 +1228,13 @@ export function VoiceControlsPanel({
                     strokeWidth={1.5}
                   />
                   <span className="hidden 2xl:inline font-mono text-[11px]">
-                    Supressor {rnnoiseEnabled ? "ON" : "OFF"}
+                    {noiseSuppressionMode === "native_rnnoise"
+                      ? isDesktop
+                        ? "RNNoise"
+                        : "Supressor ON"
+                      : noiseSuppressionMode === "webrtc_aec"
+                        ? "AEC ON"
+                        : "Supressor OFF"}
                   </span>
                 </button>
               </Tooltip.Trigger>
@@ -940,14 +1243,18 @@ export function VoiceControlsPanel({
                   sideOffset={6}
                   className="px-2.5 py-1.5 rounded-lg bg-[#09090B] hairline-box text-[11px] text-[#FAFAFA] shadow-xl z-50 animate-popover-in"
                 >
-                  {isTauri
-                    ? "Supressão neural de ruído em Rust (nnnoiseless)"
-                    : "Supressão neural de ruído no navegador (RNNoise WASM + WebRTC)"}
+                  {noiseSuppressionMode === "native_rnnoise"
+                    ? isDesktop
+                      ? "Supressão neural nativa em Rust (nnnoiseless — <1% CPU)"
+                      : "Supressão neural de ruído (RNNoise WASM)"
+                    : noiseSuppressionMode === "webrtc_aec"
+                      ? "WebRTC AEC + Supressão de ruído (ideal para caixa de som)"
+                      : "Supressor desligado (Áudio bruto 48kHz)"}
                 </Tooltip.Content>
               </Tooltip.Portal>
             </Tooltip.Root>
 
-            {/* Popover de Dispositivo de Microfone, PTT & Reset de Layout */}
+            {/* Popover Completo de Áudio (Entrada, Saída, 3 Modos NS, Noise Gate, Teste Mic, PTT) */}
             <Popover.Root
               open={settingsPopoverOpen}
               onOpenChange={setSettingsPopoverOpen}
@@ -975,11 +1282,12 @@ export function VoiceControlsPanel({
                   sideOffset={8}
                   collisionPadding={16}
                   avoidCollisions
-                  className="w-[min(19rem,calc(100vw-24px))] max-h-[calc(100dvh-28px)] overflow-y-auto rounded-xl scoped-glass p-3.5 shadow-2xl space-y-3 z-[80] text-xs text-[#FAFAFA] animate-popover-in"
+                  className="w-[min(21rem,calc(100vw-24px))] max-h-[calc(100dvh-28px)] overflow-y-auto rounded-xl scoped-glass p-3.5 shadow-2xl space-y-3 z-[80] text-xs text-[#FAFAFA] animate-popover-in"
                 >
+                  {/* Dispositivo de Entrada */}
                   <div className="space-y-1.5">
                     <label className="block text-[11px] font-mono uppercase tracking-wider text-[#A1A1AA]">
-                      Dispositivo de Entrada
+                      Microfone (Entrada)
                     </label>
                     <select
                       value={selectedMicDeviceId ?? ""}
@@ -993,50 +1301,169 @@ export function VoiceControlsPanel({
                           matched?.name ?? null,
                         );
                       }}
-                      className="w-full min-h-[40px] px-2.5 py-2 rounded-lg bg-[#09090B] hairline-box text-xs text-[#FAFAFA] focus:outline-none focus:border-[#B91C1C]"
+                      className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#09090B] hairline-box text-xs text-[#FAFAFA] focus:outline-none focus:border-[#B91C1C]"
                     >
                       <option value="">Microfone Padrão do Sistema</option>
                       {devices.map((d) => (
                         <option key={d.id} value={d.id}>
-                          {d.name} ({d.sample_rate}Hz)
+                          {d.name}
                         </option>
                       ))}
                     </select>
                   </div>
 
-                  {/* Supressor de Ruídos (Acessível também no Mobile) */}
-                  <div className="pt-2 hairline-t">
+                  {/* Dispositivo de Saída (Headset vs Caixa de Som via setSinkId) */}
+                  {outputSelectionSupported && outputDevices.length > 0 && (
+                    <div className="space-y-1.5">
+                      <label className="block text-[11px] font-mono uppercase tracking-wider text-[#A1A1AA]">
+                        Saída de Áudio (Fone / Caixa)
+                      </label>
+                      <select
+                        value={selectedOutputDeviceId ?? ""}
+                        onChange={(e) =>
+                          void setSelectedOutputDeviceId(e.target.value || null)
+                        }
+                        className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#09090B] hairline-box text-xs text-[#FAFAFA] focus:outline-none focus:border-[#B91C1C]"
+                      >
+                        <option value="">Saída Padrão do Windows</option>
+                        {outputDevices.map((d) => (
+                          <option key={d.id} value={d.id}>
+                            {d.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  {/* Modo de Supressão de Ruído (3 Modos — Padrão Discord) */}
+                  <div className="space-y-1.5 pt-2 hairline-t">
+                    <label className="block text-[11px] font-mono uppercase tracking-wider text-[#A1A1AA]">
+                      Redução de Ruído
+                    </label>
+                    <div className="grid grid-cols-3 gap-1">
+                      {NOISE_MODE_OPTIONS.map((opt) => {
+                        const active = noiseSuppressionMode === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => void setNoiseSuppressionMode(opt.id)}
+                            className={`px-2 py-1.5 rounded-lg text-[11px] font-medium transition-colors text-center ${
+                              active
+                                ? "bg-[#B91C1C] text-[#FAFAFA]"
+                                : "bg-[#09090B] hover:bg-[#16161C] text-[#A1A1AA] hairline-box"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p className="text-[10px] text-[#71717A] leading-snug">
+                      {isDesktop
+                        ? NOISE_MODE_OPTIONS.find(
+                            (o) => o.id === noiseSuppressionMode,
+                          )?.desktopHint
+                        : NOISE_MODE_OPTIONS.find(
+                            (o) => o.id === noiseSuppressionMode,
+                          )?.webHint}
+                    </p>
+                  </div>
+
+                  {/* Noise Gate VAD + Ganho de Entrada (Desktop Neural Nativo) */}
+                  {isDesktop && noiseSuppressionMode === "native_rnnoise" && (
+                    <div className="space-y-2.5 pt-2 hairline-t">
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="font-mono uppercase tracking-wider text-[#A1A1AA]">
+                            Noise Gate (VAD)
+                          </span>
+                          <span className="font-mono text-[#FAFAFA]">
+                            {vadGateThreshold <= 0.01
+                              ? "OFF"
+                              : `${Math.round(vadGateThreshold * 100)}%`}
+                          </span>
+                        </div>
+                        <Slider.Root
+                          className="relative flex items-center select-none touch-none w-full h-4"
+                          value={[Math.round(vadGateThreshold * 100)]}
+                          min={0}
+                          max={90}
+                          step={5}
+                          onValueChange={(vals) =>
+                            void setVadGateThreshold((vals[0] ?? 35) / 100)
+                          }
+                        >
+                          <Slider.Track className="bg-[#09090B] relative grow rounded-full h-1.5 hairline-box">
+                            <Slider.Range className="absolute bg-[#B91C1C] rounded-full h-full" />
+                          </Slider.Track>
+                          <Slider.Thumb
+                            className="block w-3.5 h-3.5 bg-[#FAFAFA] border border-[#B91C1C] rounded-full focus:outline-none"
+                            aria-label="Sensibilidade do Noise Gate"
+                          />
+                        </Slider.Root>
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="font-mono uppercase tracking-wider text-[#A1A1AA]">
+                            Ganho do Microfone
+                          </span>
+                          <span className="font-mono text-[#FAFAFA]">
+                            {Math.round(inputGain * 100)}%
+                          </span>
+                        </div>
+                        <Slider.Root
+                          className="relative flex items-center select-none touch-none w-full h-4"
+                          value={[Math.round(inputGain * 100)]}
+                          min={50}
+                          max={200}
+                          step={5}
+                          onValueChange={(vals) =>
+                            void setInputGain((vals[0] ?? 100) / 100)
+                          }
+                        >
+                          <Slider.Track className="bg-[#09090B] relative grow rounded-full h-1.5 hairline-box">
+                            <Slider.Range className="absolute bg-[#B91C1C] rounded-full h-full" />
+                          </Slider.Track>
+                          <Slider.Thumb
+                            className="block w-3.5 h-3.5 bg-[#FAFAFA] border border-[#B91C1C] rounded-full focus:outline-none"
+                            aria-label="Ganho do microfone"
+                          />
+                        </Slider.Root>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Calibração Visual + Teste de Microfone ao Vivo */}
+                  <div className="space-y-2 pt-2 hairline-t">
+                    {(browserMedia.micTesting ||
+                      browserMedia.nativeRnnoiseActive) && (
+                      <MicCalibrationMeter vadThreshold={vadGateThreshold} />
+                    )}
                     <button
                       type="button"
-                      onClick={() => void toggleRnnoise()}
-                      className={`w-full min-h-[38px] px-3 py-2 rounded-xl flex items-center justify-between gap-2 text-xs transition-colors ${
-                        rnnoiseEnabled
-                          ? "bg-[#16161C] border border-[#B91C1C]/60 text-[#FAFAFA]"
-                          : "bg-[#09090B] hairline-box text-[#A1A1AA] hover:text-[#FAFAFA]"
+                      onClick={() =>
+                        void (browserMedia.micTesting
+                          ? stopLocalMicTest()
+                          : startLocalMicTest())
+                      }
+                      className={`w-full min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-medium flex items-center justify-center gap-2 transition-colors ${
+                        browserMedia.micTesting
+                          ? "btn-non-destructive-active"
+                          : "bg-[#09090B] hover:bg-[#16161C] hairline-box text-[#FAFAFA]"
                       }`}
                     >
-                      <span className="flex items-center gap-2">
-                        <AudioLines
-                          className={`w-3.5 h-3.5 ${
-                            rnnoiseEnabled ? "text-[#EF4444]" : "text-[#71717A]"
-                          }`}
-                          strokeWidth={1.5}
-                        />
-                        <span>Supressor de Ruídos (RNNoise)</span>
-                      </span>
-                      <span
-                        className={`font-mono text-[10px] px-1.5 py-0.5 rounded ${
-                          rnnoiseEnabled
-                            ? "bg-[#7F1D1D]/60 text-[#FAFAFA]"
-                            : "bg-[#16161C] text-[#71717A]"
-                        }`}
-                      >
-                        {rnnoiseEnabled ? "ATIVO" : "OFF"}
+                      <Mic className="w-3.5 h-3.5" strokeWidth={1.6} />
+                      <span>
+                        {browserMedia.micTesting
+                          ? "Parar Teste de Microfone"
+                          : "Testar Microfone (Ouvir Retorno)"}
                       </span>
                     </button>
                   </div>
 
-                  {/* Controle de Volume de Áudio de Sistema (Join / Leave / Mute) */}
+                  {/* Controle de Volume de Áudio de Sistema */}
                   <div className="space-y-1.5 pt-2 hairline-t">
                     <div className="flex items-center justify-between text-[11px]">
                       <span className="font-mono uppercase tracking-wider text-[#A1A1AA]">
@@ -1071,10 +1498,11 @@ export function VoiceControlsPanel({
                     </Slider.Root>
                   </div>
 
-                  {isTauri && (
+                  {/* Push-to-Talk Global Nativo (Desktop Windows — Condvar 0% CPU ocioso) */}
+                  {isDesktop && (
                     <div className="space-y-1.5 pt-2 hairline-t">
                       <label className="block text-[11px] font-mono uppercase tracking-wider text-[#A1A1AA]">
-                        Modo de Acionamento (Push-to-Talk)
+                        Push-to-Talk Global (Jogos Fullscreen)
                       </label>
                       <div className="space-y-1">
                         {PTT_PRESETS.map((p) => {
@@ -1084,7 +1512,7 @@ export function VoiceControlsPanel({
                               key={p.label}
                               type="button"
                               onClick={() => void setPushToTalkKey(p.vk)}
-                              className={`w-full min-h-[36px] px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between transition-colors ${
+                              className={`w-full min-h-[34px] px-2.5 py-1 rounded-lg text-left flex items-center justify-between transition-colors ${
                                 active
                                   ? "bg-[#16161C] text-[#FAFAFA] border border-[#B91C1C]/50"
                                   : "hover:bg-[#16161C]/60 text-[#A1A1AA]"
@@ -1104,12 +1532,44 @@ export function VoiceControlsPanel({
                     </div>
                   )}
 
-                  {/* Botão Rápido: Resetar Layout / Encaixar Janelas */}
+                  {/* Toggle: Modo PC Fraco (Desempenho Máximo) */}
+                  <div className="pt-2 hairline-t">
+                    <button
+                      type="button"
+                      onClick={() => setLowSpecMode(!lowSpecMode)}
+                      className={`w-full px-2.5 py-2 rounded-xl text-left flex items-center justify-between gap-2 transition-colors ${
+                        lowSpecMode
+                          ? "bg-[#7F1D1D]/45 border border-[#EF4444] text-[#FAFAFA]"
+                          : "bg-[#09090B] hover:bg-[#16161C] hairline-box text-[#A1A1AA]"
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-semibold text-[#FAFAFA] flex items-center gap-1.5">
+                          <Cpu className="w-3.5 h-3.5 text-[#EF4444] shrink-0" strokeWidth={1.6} />
+                          <span>Modo PC Fraco</span>
+                        </div>
+                        <p className="text-[10px] text-[#71717A] leading-snug mt-0.5">
+                          Desliga vidro fosco, animações e pausa prévia local
+                        </p>
+                      </div>
+                      <span
+                        className={`px-1.5 py-0.5 rounded font-mono text-[10px] shrink-0 ${
+                          lowSpecMode
+                            ? "bg-[#B91C1C] text-[#FAFAFA]"
+                            : "bg-[#16161C] text-[#71717A]"
+                        }`}
+                      >
+                        {lowSpecMode ? "ON" : "OFF"}
+                      </span>
+                    </button>
+                  </div>
+
+                  {/* Botão Rápido: Resetar Layout */}
                   <div className="pt-2 hairline-t">
                     <button
                       type="button"
                       onClick={handleResetLayout}
-                      className="w-full min-h-[38px] px-3 py-2 rounded-xl bg-[#16161C] hover:bg-[#1E1E26] border border-[#B91C1C]/45 text-xs font-medium text-[#FAFAFA] flex items-center justify-center gap-2 transition-all hover:shadow-[0_0_16px_rgba(185,28,28,0.28)]"
+                      className="w-full min-h-[36px] px-3 py-1.5 rounded-xl bg-[#16161C] hover:bg-[#1E1E26] border border-[#B91C1C]/45 text-xs font-medium text-[#FAFAFA] flex items-center justify-center gap-2 transition-all hover:shadow-[0_0_16px_rgba(185,28,28,0.28)]"
                     >
                       <RotateCcw
                         className="w-3.5 h-3.5 text-[#EF4444]"
@@ -1122,7 +1582,7 @@ export function VoiceControlsPanel({
               </Popover.Portal>
             </Popover.Root>
 
-            {/* Botão Mute — Regra Não-Destrutiva (#1E1E26 + #F87171) */}
+            {/* Botão Mute */}
             <button
               type="button"
               onClick={() => void toggleMute()}
@@ -1145,7 +1605,7 @@ export function VoiceControlsPanel({
               <span className="hidden xl:inline">{muted ? "Mutado" : "Mutar"}</span>
             </button>
 
-            {/* Botão Ensurdecer — Regra Não-Destrutiva (#1E1E26 + #F87171) */}
+            {/* Botão Ensurdecer */}
             <button
               type="button"
               onClick={() => void toggleDeafen()}
@@ -1174,29 +1634,162 @@ export function VoiceControlsPanel({
             {/* Ações exclusivas quando conectado em canal de voz */}
             {activeVoiceChannelName && (
               <>
-                {(isTauri || browserScreenShareSupported) &&
+                {(isDesktop || browserScreenShareSupported) &&
                   (sharingWindow ? (
-                    <button
-                      type="button"
-                      onClick={() => void stopWindowShare()}
-                      className="btn-non-destructive-active min-h-[38px] min-w-[38px] px-2 xl:px-3 py-1.5 rounded-lg text-xs font-medium flex items-center justify-center gap-1.5"
-                      title={`Parar transmissão (${sharingWindow.title})`}
-                      aria-label="Parar transmissão"
-                    >
-                      <MonitorOff
-                        className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0"
-                        strokeWidth={1.5}
-                      />
-                      <span className="hidden xl:inline max-w-[110px] truncate">
-                        Parar ({sharingWindow.title})
-                      </span>
-                    </button>
+                    <div className="flex items-center gap-1">
+                      {/* Trocar fonte de áudio WASAPI ao vivo sem derrubar o vídeo */}
+                      {isDesktop && (
+                        <Popover.Root
+                          open={audioSwitchOpen}
+                          onOpenChange={(open) => {
+                            setAudioSwitchOpen(open);
+                            if (open) {
+                              void listCaptureWindows()
+                                .then((list) =>
+                                  setWindows(sortWindowsWithActiveGameFirst(list)),
+                                )
+                                .catch(() => {});
+                            }
+                          }}
+                        >
+                          <Popover.Trigger asChild>
+                            <button
+                              type="button"
+                              className="min-h-[38px] min-w-[38px] px-2 py-1.5 rounded-lg bg-[#16161C] hover:bg-[#1E1E26] border border-[#B91C1C]/50 text-xs text-[#FAFAFA] flex items-center justify-center gap-1 transition-colors"
+                              title="Trocar fonte de áudio WASAPI ao vivo (sem interromper o vídeo)"
+                            >
+                              {sharingWindow.audioMode === "none" ? (
+                                <VolumeX
+                                  className="w-3.5 h-3.5 text-[#71717A]"
+                                  strokeWidth={1.6}
+                                />
+                              ) : (
+                                <Volume2
+                                  className="w-3.5 h-3.5 text-[#EF4444]"
+                                  strokeWidth={1.6}
+                                />
+                              )}
+                            </button>
+                          </Popover.Trigger>
+                          <Popover.Portal>
+                            <Popover.Content
+                              side="top"
+                              align="end"
+                              sideOffset={8}
+                              className="w-72 max-h-80 overflow-y-auto rounded-xl scoped-glass p-3 shadow-2xl z-[80] text-xs text-[#FAFAFA] space-y-2 animate-popover-in"
+                            >
+                              <div className="font-mono text-[10px] uppercase tracking-wider text-[#A1A1AA]">
+                                Áudio da Transmissão (Ao Vivo)
+                              </div>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await switchWindowShareAudio({
+                                    audioMode: "exclude_self",
+                                    pid: 0,
+                                  });
+                                  setAudioSwitchOpen(false);
+                                }}
+                                className={`w-full px-2.5 py-2 rounded-lg text-left flex items-center justify-between ${
+                                  sharingWindow.audioMode === "exclude_self"
+                                    ? "bg-[#7F1D1D]/50 border border-[#EF4444]"
+                                    : "bg-[#09090B] hover:bg-[#16161C] hairline-box"
+                                }`}
+                              >
+                                <span>Áudio do PC (Sem Eco da Call)</span>
+                                {sharingWindow.audioMode === "exclude_self" && (
+                                  <Check className="w-3.5 h-3.5 text-[#EF4444]" />
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await switchWindowShareAudio({
+                                    audioMode: "none",
+                                    pid: 0,
+                                  });
+                                  setAudioSwitchOpen(false);
+                                }}
+                                className={`w-full px-2.5 py-2 rounded-lg text-left flex items-center justify-between ${
+                                  sharingWindow.audioMode === "none"
+                                    ? "bg-[#1E1E26] border border-[#F87171]/60"
+                                    : "bg-[#09090B] hover:bg-[#16161C] hairline-box"
+                                }`}
+                              >
+                                <span>Sem Áudio (Somente Vídeo)</span>
+                                {sharingWindow.audioMode === "none" && (
+                                  <Check className="w-3.5 h-3.5 text-[#F87171]" />
+                                )}
+                              </button>
+                              {windows.length > 0 && (
+                                <div className="pt-1.5 hairline-t space-y-1">
+                                  <div className="font-mono text-[10px] text-[#71717A]">
+                                    ISOLAR APENAS UM APP/JOGO:
+                                  </div>
+                                  {windows.map((w) => {
+                                    const active =
+                                      sharingWindow.audioMode === "include_pid" &&
+                                      sharingWindow.pid === w.pid;
+                                    return (
+                                      <button
+                                        key={w.hwnd}
+                                        type="button"
+                                        onClick={async () => {
+                                          await switchWindowShareAudio({
+                                            audioMode: "include_pid",
+                                            pid: w.pid,
+                                            title: w.title,
+                                          });
+                                          setAudioSwitchOpen(false);
+                                        }}
+                                        className={`w-full px-2 py-1.5 rounded-lg text-left flex items-center gap-2 ${
+                                          active
+                                            ? "bg-[#7F1D1D]/50 border border-[#EF4444]"
+                                            : "bg-[#09090B] hover:bg-[#16161C] hairline-box"
+                                        }`}
+                                      >
+                                        {w.icon_png_base64 && (
+                                          <img
+                                            src={`data:image/png;base64,${w.icon_png_base64}`}
+                                            alt=""
+                                            className="w-3.5 h-3.5 shrink-0"
+                                          />
+                                        )}
+                                        <span className="truncate flex-1">
+                                          {w.title}
+                                        </span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </Popover.Content>
+                          </Popover.Portal>
+                        </Popover.Root>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => void stopWindowShare()}
+                        className="btn-non-destructive-active min-h-[38px] min-w-[38px] px-2 xl:px-3 py-1.5 rounded-lg text-xs font-medium flex items-center justify-center gap-1.5"
+                        title={`Parar transmissão (${sharingWindow.title})`}
+                        aria-label="Parar transmissão"
+                      >
+                        <MonitorOff
+                          className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0"
+                          strokeWidth={1.5}
+                        />
+                        <span className="hidden xl:inline max-w-[110px] truncate">
+                          Parar ({sharingWindow.title})
+                        </span>
+                      </button>
+                    </div>
                   ) : (
                     <button
                       type="button"
                       onClick={() => void openWindowPicker()}
                       className="min-h-[38px] min-w-[38px] px-2 xl:px-3 py-1.5 rounded-lg btn-crimson-vivid text-[#FAFAFA] text-xs font-medium flex items-center justify-center gap-1.5"
-                      title="Compartilhar Tela"
+                      title="Compartilhar Tela / Jogo"
                       aria-label="Compartilhar Tela"
                     >
                       <MonitorUp
@@ -1207,7 +1800,7 @@ export function VoiceControlsPanel({
                     </button>
                   ))}
 
-                {/* Botão Desconectar — Regra Não-Destrutiva (#1E1E26 + #F87171) */}
+                {/* Botão Desconectar */}
                 <button
                   type="button"
                   onClick={() => void leaveVoiceChannel()}
@@ -1227,46 +1820,44 @@ export function VoiceControlsPanel({
         </div>
 
         {(error ||
-          (!isTauri && browserMedia.micNotice) ||
-          (activeVoiceChannelName &&
-            !isTauri &&
-            !browserScreenShareSupported)) && (
+          browserMedia.micNotice ||
+          (activeVoiceChannelName && !isDesktop && !browserScreenShareSupported)) && (
           <div className="px-3 sm:px-4 pb-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono shrink-0">
-            {(error || (!isTauri && browserMedia.micNotice)) && (
+            {(error || browserMedia.micNotice) && (
               <div className="flex items-center gap-2 min-w-0">
                 <span className="text-[#F87171] truncate">
                   {error ?? browserMedia.micNotice}
                 </span>
-                {!isTauri && browserMedia.micNotice && activeVoiceChannelName && (
+                {browserMedia.micNotice && activeVoiceChannelName && (
                   <button
                     type="button"
                     onClick={() => void retryBrowserMicPublish()}
                     className="px-2 py-0.5 rounded bg-[#16161C] hover:bg-[#1E1E26] hairline-box text-[10px] text-[#FAFAFA] flex items-center gap-1 shrink-0 transition-colors"
                   >
-                    <RefreshCw className="w-2.5 h-2.5 text-[#EF4444]" strokeWidth={1.75} />
+                    <RefreshCw
+                      className="w-2.5 h-2.5 text-[#EF4444]"
+                      strokeWidth={1.75}
+                    />
                     <span>Tentar novamente</span>
                   </button>
                 )}
               </div>
             )}
-            {activeVoiceChannelName &&
-              !isTauri &&
-              !browserScreenShareSupported && (
-                <span className="text-[#71717A] ml-auto">
-                  Compartilhar tela: disponível via HTTPS ou App Nativo
-                </span>
-              )}
+            {activeVoiceChannelName && !isDesktop && !browserScreenShareSupported && (
+              <span className="text-[#71717A] ml-auto">
+                Compartilhar tela: disponível via HTTPS ou App Nativo
+              </span>
+            )}
           </div>
         )}
 
-        {/* Modal Centralizado de Seleção de Janela / Tela (WGC + Áudio Isolado WASAPI) */}
+        {/* Modal Unificado de Transmissão (Qualidade 720p–1440p60 + WASAPI Isolado / Sem Eco) */}
         <Modal
           open={pickerOpen}
           onOpenChange={setPickerOpen}
           overlayZIndexClass="z-[75]"
-          contentClassName="w-[92vw] max-w-2xl rounded-2xl bg-[#101014] hairline-box shadow-2xl overflow-hidden flex flex-col max-h-[82dvh]"
+          contentClassName="w-[92vw] max-w-2xl rounded-2xl bg-[#101014] hairline-box shadow-2xl overflow-hidden flex flex-col max-h-[85dvh]"
         >
-          {/* Header com Brilho Radial Carmesim */}
           <div className="px-6 py-4 crimson-header-glow crimson-header-animated-border hairline-b flex items-center justify-between shrink-0">
             <div className="flex items-center gap-3">
               <div className="w-9 h-9 rounded-xl bg-[#16161C] border border-[#B91C1C]/50 flex items-center justify-center">
@@ -1277,10 +1868,12 @@ export function VoiceControlsPanel({
               </div>
               <div>
                 <Dialog.Title className="text-sm font-semibold text-[#FAFAFA]">
-                  Transmitir Aplicação ou Jogo
+                  Transmitir Tela ou Jogo
                 </Dialog.Title>
                 <Dialog.Description className="text-xs text-[#A1A1AA]">
-                  Captura nativa Windows Graphics Capture com isolamento de áudio por PID
+                  {isDesktop
+                    ? "Encode GPU H.264 + Áudio WASAPI Nativo sem eco das vozes da call"
+                    : "Escolha a qualidade da transmissão antes de selecionar a tela"}
                 </Dialog.Description>
               </div>
             </div>
@@ -1295,122 +1888,246 @@ export function VoiceControlsPanel({
             </Dialog.Close>
           </div>
 
-          {/* Barra de Configuração de Captura */}
-          <div className="px-6 py-3 bg-[#09090B] hairline-b flex flex-wrap items-center justify-between gap-3 text-xs shrink-0">
-            <label className="flex items-center gap-2.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={shareAudio}
-                onChange={(e) => setShareAudio(e.target.checked)}
-                className="accent-[#B91C1C] w-4 h-4 rounded"
-              />
-              <span className="font-medium text-[#FAFAFA]">
-                Capturar áudio isolado do processo
-              </span>
-              {shareAudio && (
-                <span className="px-2 py-0.5 rounded-full bg-[#7F1D1D] border border-[#EF4444] font-mono text-[10px] text-[#FAFAFA] flex items-center gap-1">
-                  <Sparkles className="w-2.5 h-2.5" strokeWidth={1.75} />
-                  WASAPI ISOLADO ATIVO
+          <div className="p-5 overflow-y-auto space-y-5">
+            {/* Presets de Resolução & FPS */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-mono uppercase tracking-wider text-[#A1A1AA]">
+                  Qualidade de Vídeo (GPU H.264)
                 </span>
-              )}
-            </label>
+                <span className="font-mono text-[11px] text-[#EF4444]">
+                  {(
+                    SCREEN_SHARE_PRESETS[screenSharePreset].maxBitrate /
+                    1_000_000
+                  ).toFixed(1)}{" "}
+                  Mbps
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                {SCREEN_PRESET_ORDER.map((presetId) => {
+                  const spec = SCREEN_SHARE_PRESETS[presetId];
+                  const active = screenSharePreset === presetId;
+                  return (
+                    <button
+                      key={presetId}
+                      type="button"
+                      onClick={() => setScreenSharePreset(presetId)}
+                      className={`px-2.5 py-2 rounded-xl text-center transition-all ${
+                        active
+                          ? "bg-[#B91C1C] text-[#FAFAFA] shadow-[0_0_16px_rgba(185,28,28,0.35)]"
+                          : "bg-[#16161C] hover:bg-[#1E1E26] text-[#A1A1AA] hairline-box"
+                      }`}
+                    >
+                      <div className="text-xs font-semibold">
+                        {spec.height}p
+                      </div>
+                      <div className="font-mono text-[10px] opacity-85">
+                        {spec.fps} FPS
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
-            <div className="flex items-center gap-1.5 font-mono text-[11px]">
-              <span className="text-[#A1A1AA]">TAXA:</span>
-              {([30, 60] as const).map((fps) => (
+            {/* Fonte de Áudio (WASAPI Nativo no Desktop) */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="font-mono text-xs uppercase tracking-wider text-[#A1A1AA]">
+                  Fonte de Áudio da Transmissão
+                </span>
+                {isDesktop && selectedAudioMode !== "none" && (
+                  <span className="px-2 py-0.5 rounded-full bg-[#7F1D1D] border border-[#EF4444] font-mono text-[10px] text-[#FAFAFA] flex items-center gap-1">
+                    <Sparkles className="w-2.5 h-2.5" strokeWidth={1.75} />
+                    WASAPI SEM ECO
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {isDesktop && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedAudioMode("include_pid");
+                      if (!selectedAudioWindow && windows.length > 0) {
+                        setSelectedAudioWindow(windows[0] ?? null);
+                      }
+                    }}
+                    className={`p-3 rounded-xl text-left transition-all ${
+                      selectedAudioMode === "include_pid"
+                        ? "bg-[#1E1E26] border border-[#EF4444] text-[#FAFAFA]"
+                        : "bg-[#16161C] hover:bg-[#1E1E26] hairline-box text-[#A1A1AA]"
+                    }`}
+                  >
+                    <div className="text-xs font-semibold">
+                      Áudio Isolado do Jogo
+                    </div>
+                    <div className="text-[10px] text-[#71717A] mt-0.5">
+                      Captura apenas o app/jogo escolhido (por PID)
+                    </div>
+                  </button>
+                )}
+
                 <button
-                  key={fps}
                   type="button"
-                  onClick={() => setTargetFps(fps)}
-                  className={`px-2 py-1 rounded-md transition-colors ${
-                    targetFps === fps
-                      ? "bg-[#B91C1C] text-[#FAFAFA]"
-                      : "bg-[#16161C] text-[#A1A1AA] hairline-box"
+                  onClick={() => {
+                    setSelectedAudioMode("exclude_self");
+                    setSelectedAudioWindow(null);
+                  }}
+                  className={`p-3 rounded-xl text-left transition-all ${
+                    selectedAudioMode === "exclude_self"
+                      ? "bg-[#1E1E26] border border-[#EF4444] text-[#FAFAFA]"
+                      : "bg-[#16161C] hover:bg-[#1E1E26] hairline-box text-[#A1A1AA]"
                   }`}
                 >
-                  {fps} FPS
+                  <div className="text-xs font-semibold">
+                    {isDesktop ? "Áudio do PC (Sem Eco)" : "Compartilhar Áudio"}
+                  </div>
+                  <div className="text-[10px] text-[#71717A] mt-0.5">
+                    {isDesktop
+                      ? "Todo áudio do Windows exceto vozes do Cafofo"
+                      : "Áudio da aba ou tela selecionada"}
+                  </div>
                 </button>
-              ))}
-            </div>
-          </div>
 
-          {/* Grade de Janelas Enumeradas com Miniaturas, Ícones e PID */}
-          <div className="p-6 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {windows.length === 0 && (
-              <div className="col-span-full py-12 text-center space-y-2">
-                <Cpu
-                  className="w-8 h-8 text-[#71717A] mx-auto"
-                  strokeWidth={1.5}
-                />
-                <p className="text-xs text-[#A1A1AA]">
-                  Nenhuma janela gráfica enumerada neste momento.
-                </p>
-                <p className="text-[11px] font-mono text-[#71717A]">
-                  Execute dentro do runtime Tauri Desktop para listar janelas WGC.
-                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedAudioMode("none");
+                    setSelectedAudioWindow(null);
+                  }}
+                  className={`p-3 rounded-xl text-left transition-all ${
+                    selectedAudioMode === "none"
+                      ? "bg-[#1E1E26] border border-[#EF4444] text-[#FAFAFA]"
+                      : "bg-[#16161C] hover:bg-[#1E1E26] hairline-box text-[#A1A1AA]"
+                  }`}
+                >
+                  <div className="text-xs font-semibold">Sem Áudio</div>
+                  <div className="text-[10px] text-[#71717A] mt-0.5">
+                    Transmite somente imagem (menor uso de banda)
+                  </div>
+                </button>
+              </div>
+            </div>
+
+            {/* Grade de Apps/Jogos para Isolamento por PID (Desktop) */}
+            {isDesktop && selectedAudioMode === "include_pid" && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-[11px] font-mono text-[#A1A1AA]">
+                  <span>SELECIONE O JOGO / APP PARA ISOLAR O ÁUDIO</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void listCaptureWindows()
+                        .then((list) =>
+                          setWindows(sortWindowsWithActiveGameFirst(list)),
+                        )
+                        .catch(() => {})
+                    }
+                    className="text-[#EF4444] hover:underline flex items-center gap-1"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    Atualizar
+                  </button>
+                </div>
+
+                {windows.length === 0 ? (
+                  <div className="py-6 text-center space-y-1 bg-[#09090B] rounded-xl hairline-box">
+                    <Cpu className="w-6 h-6 text-[#71717A] mx-auto" />
+                    <p className="text-xs text-[#A1A1AA]">
+                      Nenhuma janela gráfica detectada no momento.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-1">
+                    {windows.map((w) => {
+                      const isSelected = selectedAudioWindow?.hwnd === w.hwnd;
+                      const isActiveGame =
+                        Boolean(currentGame?.process_name) &&
+                        w.process_name.toLowerCase() ===
+                          currentGame?.process_name?.toLowerCase();
+                      return (
+                        <button
+                          key={w.hwnd}
+                          type="button"
+                          onClick={() => setSelectedAudioWindow(w)}
+                          className={`p-2.5 rounded-xl text-left flex items-center gap-2.5 transition-all ${
+                            isSelected
+                              ? "bg-[#7F1D1D]/40 border border-[#EF4444]"
+                              : "bg-[#16161C] hover:bg-[#1E1E26] hairline-box"
+                          }`}
+                        >
+                          {w.icon_png_base64 ? (
+                            <img
+                              src={`data:image/png;base64,${w.icon_png_base64}`}
+                              alt=""
+                              className="w-7 h-7 object-contain shrink-0"
+                            />
+                          ) : (
+                            <MonitorUp className="w-6 h-6 text-[#71717A] shrink-0" />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-xs font-medium text-[#FAFAFA] truncate">
+                                {w.title}
+                              </span>
+                              {isActiveGame && (
+                                <span className="px-1.5 py-0.5 rounded bg-[#B91C1C] font-mono text-[8px] text-white shrink-0">
+                                  JOGO ATIVO
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10px] font-mono text-[#71717A] truncate">
+                              {w.process_name} • PID {w.pid}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
+          </div>
 
-            {windows.map((w) => (
+          {/* Rodapé do Modal de Transmissão */}
+          <div className="px-6 py-3.5 bg-[#09090B] hairline-t flex items-center justify-between gap-3 shrink-0">
+            <span className="text-[11px] font-mono text-[#71717A] truncate">
+              {SCREEN_SHARE_PRESETS[screenSharePreset].label} •{" "}
+              {selectedAudioMode === "include_pid"
+                ? selectedAudioWindow
+                  ? `Áudio: ${selectedAudioWindow.process_name}`
+                  : "Selecione um app"
+                : selectedAudioMode === "exclude_self"
+                  ? isDesktop
+                    ? "Áudio: PC sem eco do Cafofo"
+                    : "Áudio: Ativo"
+                  : "Sem áudio"}
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  className="px-3.5 py-2 rounded-xl bg-[#16161C] hover:bg-[#1E1E26] hairline-box text-xs text-[#A1A1AA] hover:text-[#FAFAFA]"
+                >
+                  Cancelar
+                </button>
+              </Dialog.Close>
               <button
-                key={w.hwnd}
                 type="button"
-                onClick={async () => {
-                  await startWindowShare({
-                    hwnd: w.hwnd,
-                    pid: w.pid,
-                    title: w.title,
-                    targetFps,
-                    shareAudio,
-                  });
-                  setPickerOpen(false);
-                }}
-                className="group text-left rounded-xl bg-[#16161C] hover:bg-[#1E1E26] hairline-box hover:border-[#B91C1C] transition-all overflow-hidden flex flex-col"
+                disabled={
+                  isDesktop &&
+                  selectedAudioMode === "include_pid" &&
+                  !selectedAudioWindow
+                }
+                onClick={() => void handleConfirmScreenShare()}
+                className="px-4 py-2 rounded-xl btn-crimson-vivid disabled:opacity-40 text-xs font-semibold text-[#FAFAFA] flex items-center gap-1.5"
               >
-                <div className="h-24 w-full bg-[#09090B] architectural-grid-overlay relative flex items-center justify-center hairline-b">
-                  {w.icon_png_base64 ? (
-                    <img
-                      src={`data:image/png;base64,${w.icon_png_base64}`}
-                      alt=""
-                      className="w-10 h-10 object-contain drop-shadow-lg group-hover:scale-110 transition-transform"
-                    />
-                  ) : (
-                    <MonitorUp
-                      className="w-8 h-8 text-[#71717A] group-hover:text-[#EF4444] transition-colors"
-                      strokeWidth={1.5}
-                    />
-                  )}
-
-                  <span className="absolute top-2 right-2 px-1.5 py-0.5 rounded bg-[#101014] hairline-box font-mono text-[10px] text-[#A1A1AA]">
-                    PID {w.pid}
-                  </span>
-
-                  {shareAudio && (
-                    <span className="absolute bottom-2 left-2 px-2 py-0.5 rounded-full bg-[#7F1D1D]/90 border border-[#EF4444]/70 font-mono text-[9px] text-[#FAFAFA]">
-                      ÁUDIO ISOLADO
-                    </span>
-                  )}
-                </div>
-
-                <div className="p-3 flex items-center gap-2.5">
-                  {w.icon_png_base64 && (
-                    <img
-                      src={`data:image/png;base64,${w.icon_png_base64}`}
-                      alt=""
-                      className="w-4 h-4 shrink-0"
-                    />
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <div className="text-xs font-medium text-[#FAFAFA] truncate">
-                      {w.title}
-                    </div>
-                    <div className="text-[11px] font-mono text-[#71717A] truncate">
-                      {w.process_name}
-                    </div>
-                  </div>
-                </div>
+                <MonitorUp className="w-3.5 h-3.5" strokeWidth={1.75} />
+                <span>Escolher Tela e Transmitir</span>
               </button>
-            ))}
+            </div>
           </div>
         </Modal>
       </section>

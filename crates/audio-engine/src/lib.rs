@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use microphone::{list_input_devices, MicrophoneCapture, MicrophoneConfig};
-pub use process_loopback::{LoopbackMode, ProcessLoopbackCapture, ProcessLoopbackConfig};
+pub use process_loopback::{
+    LoopbackMode, LoopbackTargetMode, ProcessLoopbackCapture, ProcessLoopbackConfig,
+};
 pub use ptt::{PushToTalkConfig, PushToTalkMonitor};
 
 /// Target sample rate required by RNNoise (`nnnoiseless`) and WebRTC/LiveKit Opus.

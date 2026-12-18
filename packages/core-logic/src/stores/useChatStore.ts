@@ -493,7 +493,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
         });
       }
 
-      const effectiveReplyId = replyToId ?? get().replyingTo?.id ?? null;
+      const stateReply = get().replyingTo;
+      const effectiveReplyId =
+        replyToId ??
+        (stateReply && stateReply.channel_id === channelId ? stateReply.id : null);
 
       const { data, error } = await supabase
         .from("messages")
@@ -605,6 +608,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   setActiveChannelId: (channelId) => {
     set((prev) => ({
       activeChannelId: channelId,
+      replyingTo: prev.activeChannelId !== channelId ? null : prev.replyingTo,
       isAtBottomByChannel: channelId
         ? { ...prev.isAtBottomByChannel, [channelId]: prev.isAtBottomByChannel[channelId] ?? true }
         : prev.isAtBottomByChannel,

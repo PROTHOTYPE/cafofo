@@ -65,7 +65,7 @@ export interface OutgoingDirectCall {
   calleeName: string;
   calleeAvatarUrl: string | null;
   startedAt: number;
-  status: "ringing" | "declined" | "missed";
+  status: "ringing" | "declined" | "missed" | "busy";
 }
 
 export interface IncomingDmNotificationEvent {
@@ -167,11 +167,38 @@ async function fetchProfilesMap(
 
 async function sendDirectSignalToUser(
   targetUserId: string,
-  event: "dm_call_ring" | "dm_call_accept" | "dm_call_decline" | "dm_call_cancel",
+  event:
+    | "dm_call_ring"
+    | "dm_call_accept"
+    | "dm_call_decline"
+    | "dm_call_cancel"
+    | "dm_call_busy",
   payload: Record<string, unknown>,
 ): Promise<void> {
   const supabase = getSupabaseClientOrThrow();
-  const tempChannel = supabase.channel(`cafofo-user-inbox:${targetUserId}`, {
+  const topicName = `cafofo-user-inbox:${targetUserId}`;
+
+  // Never tear down our own active inbox channel if it already exists
+  const existing = supabase
+    .getChannels()
+    .find(
+      (c) =>
+        c.topic === `realtime:${topicName}` ||
+        c.topic === topicName,
+    );
+
+  if (existing && (existing as unknown as { state?: string }).state === "joined") {
+    await existing
+      .send({
+        type: "broadcast",
+        event,
+        payload,
+      })
+      .catch(() => {});
+    return;
+  }
+
+  const tempChannel = supabase.channel(topicName, {
     config: { broadcast: { self: false, ack: false } },
   });
 
@@ -201,7 +228,9 @@ async function sendDirectSignalToUser(
     });
   });
 
-  await supabase.removeChannel(tempChannel).catch(() => {});
+  if (tempChannel !== userInboxChannel) {
+    await supabase.removeChannel(tempChannel).catch(() => {});
+  }
 }
 
 let socialDbChannel: RealtimeChannel | null = null;
@@ -617,7 +646,26 @@ export const useFriendsStore = create<FriendsState>((set, get) => ({
         if (data.callerId === userId) return;
 
         // If already connected to this exact 1:1 call room, ignore duplicate ring
-        if (useVoiceStore.getState().activeVoiceChannelId === data.roomId) {
+        const currentVoiceChannel = useVoiceStore.getState().activeVoiceChannelId;
+        if (currentVoiceChannel === data.roomId) {
+          return;
+        }
+
+        // If recipient is already busy in another voice call or already ringing, reply busy instead of overwriting!
+        const currentState = get();
+        const isBusy =
+          Boolean(currentVoiceChannel) ||
+          Boolean(currentState.outgoingCall?.status === "ringing") ||
+          Boolean(
+            currentState.incomingCall &&
+              currentState.incomingCall.callId !== data.callId,
+          );
+        if (isBusy) {
+          void sendDirectSignalToUser(data.callerId, "dm_call_busy", {
+            callId: data.callId,
+            roomId: data.roomId,
+            calleeId: userId,
+          }).catch(() => {});
           return;
         }
 
@@ -670,6 +718,27 @@ export const useFriendsStore = create<FriendsState>((set, get) => ({
               : prev,
           );
         }, 2500);
+      })
+      .on("broadcast", { event: "dm_call_busy" }, ({ payload }) => {
+        const callId = (payload as { callId?: string } | null)?.callId;
+        set((prev) => {
+          if (
+            !prev.outgoingCall ||
+            (callId && prev.outgoingCall.callId !== callId)
+          ) {
+            return prev;
+          }
+          return {
+            outgoingCall: { ...prev.outgoingCall, status: "busy" },
+          };
+        });
+        setTimeout(() => {
+          set((prev) =>
+            prev.outgoingCall?.status === "busy"
+              ? { outgoingCall: null }
+              : prev,
+          );
+        }, 3000);
       })
       .on("broadcast", { event: "dm_call_accept" }, ({ payload }) => {
         const callId = (payload as { callId?: string } | null)?.callId;

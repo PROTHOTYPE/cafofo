@@ -17,8 +17,9 @@ tauri-build = { version = "2", features = [] }
 cafofo-audio-engine = { path = "../../../crates/audio-engine" }
 cafofo-game-detector = { path = "../../../crates/game-detector" }
 cafofo-protocol = { path = "../../../crates/protocol" }
-cafofo-screen-capture = { path = "../../../crates/screen-capture" }
-livekit = { version = "0.11", features = ["native-tls"] }
+cafofo-screen-capture = { path = "../../../crates/screen-capture", default-features = false }
+futures-util = "0.3"
+getrandom = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
 ringbuf = "0.4"
 rodio = "0.20"
@@ -30,6 +31,7 @@ tauri-plugin-dialog = "2"
 tauri-plugin-process = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs", "io-util"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
