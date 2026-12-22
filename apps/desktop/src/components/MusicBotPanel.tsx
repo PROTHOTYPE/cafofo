@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import * as Slider from "@radix-ui/react-slider";
 import {
   useMusicStore,
@@ -18,7 +18,9 @@ import {
   SkipForward,
   Square,
   Trash2,
+  Volume1,
   Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import { UNLOCK_MUSIC_AUDIO_EVENT } from "./MusicAudioEngine";
@@ -68,6 +70,22 @@ export function MusicBotPanel() {
   const [query, setQuery] = useState("");
   const [draggingSeekSec, setDraggingSeekSec] = useState<number | null>(null);
   const [fallbackElapsedSec, setFallbackElapsedSec] = useState(0);
+  const lastNonZeroVolumeRef = useRef(volume > 0 ? volume : 40);
+
+  useEffect(() => {
+    if (volume > 0) {
+      lastNonZeroVolumeRef.current = volume;
+    }
+  }, [volume]);
+
+  const handleToggleMusicMute = () => {
+    if (volume > 0) {
+      lastNonZeroVolumeRef.current = volume;
+      setVolume(0);
+    } else {
+      setVolume(lastNonZeroVolumeRef.current || 40);
+    }
+  };
 
   useEffect(() => {
     if (!current) {
@@ -397,19 +415,41 @@ export function MusicBotPanel() {
                   </button>
                 </div>
 
-                {/* Volume Dedicado do Bot (0%-200%) */}
-                <div className="flex items-center gap-1.5 flex-1 min-w-[84px] max-w-[116px]">
-                  <Volume2
-                    className="w-3.5 h-3.5 text-[#A1A1AA] shrink-0"
-                    strokeWidth={1.5}
-                  />
+                {/* Volume Dedicado do Bot (0%-100%, curva logarítmica perceptual) */}
+                <div className="flex items-center gap-1.5 flex-1 min-w-[88px] max-w-[122px]">
+                  <button
+                    type="button"
+                    onClick={handleToggleMusicMute}
+                    className="text-[#A1A1AA] hover:text-[#FAFAFA] transition-colors shrink-0"
+                    title={
+                      volume === 0
+                        ? "Reativar som do Bot (só para você)"
+                        : "Silenciar Bot (só para você)"
+                    }
+                    aria-label={
+                      volume === 0
+                        ? "Reativar som do Bot"
+                        : "Silenciar Bot localmente"
+                    }
+                  >
+                    {volume === 0 ? (
+                      <VolumeX
+                        className="w-3.5 h-3.5 text-[#F87171]"
+                        strokeWidth={1.5}
+                      />
+                    ) : volume < 50 ? (
+                      <Volume1 className="w-3.5 h-3.5" strokeWidth={1.5} />
+                    ) : (
+                      <Volume2 className="w-3.5 h-3.5" strokeWidth={1.5} />
+                    )}
+                  </button>
                   <Slider.Root
                     className="relative flex items-center select-none touch-none flex-1 h-4"
                     value={[volume]}
                     min={0}
-                    max={200}
-                    step={2}
-                    onValueChange={(vals) => setVolume(vals[0] ?? 65)}
+                    max={100}
+                    step={1}
+                    onValueChange={(vals) => setVolume(vals[0] ?? 40)}
                   >
                     <Slider.Track className="bg-[#16161C] relative grow rounded-full h-1">
                       <Slider.Range className="absolute bg-[#EF4444] rounded-full h-full" />

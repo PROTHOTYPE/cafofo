@@ -4,8 +4,20 @@ import type { Json } from "../supabase/types";
 import { getSupabaseClientOrThrow, useAuthStore } from "./useAuthStore";
 import { useVoiceStore } from "./useVoiceStore";
 
-const MUSIC_VOLUME_STORAGE_KEY = "cafofo:music-volume:v1";
+const MUSIC_VOLUME_STORAGE_KEY = "cafofo:music-volume:v2";
+const DEFAULT_MUSIC_VOLUME = 40;
+// Curva logarítmica perceptual (~-54 dB em 10% até 0 dB em 100%) para que
+// volumes baixos sejam realmente suaves como música de fundo em calls e jogos.
+const MUSIC_VOLUME_LOG_BASE = 400;
 const MAX_QUEUE_LEN = 50;
+
+export function musicVolumePercentToGain(volumePercent: number): number {
+  if (!Number.isFinite(volumePercent) || volumePercent <= 0) return 0;
+  const clamped = Math.min(100, Math.max(0, volumePercent));
+  if (clamped >= 100) return 1;
+  const x = clamped / 100;
+  return (Math.pow(MUSIC_VOLUME_LOG_BASE, x) - 1) / (MUSIC_VOLUME_LOG_BASE - 1);
+}
 
 export type MusicPlaybackStatus =
   | "idle"
@@ -58,15 +70,15 @@ interface RoomMusicRow {
 }
 
 function loadMusicVolume(): number {
-  if (typeof localStorage === "undefined") return 65;
+  if (typeof localStorage === "undefined") return DEFAULT_MUSIC_VOLUME;
   try {
     const raw = localStorage.getItem(MUSIC_VOLUME_STORAGE_KEY);
-    if (!raw) return 65;
+    if (!raw) return DEFAULT_MUSIC_VOLUME;
     const parsed = Number(raw);
-    if (!Number.isFinite(parsed)) return 65;
-    return Math.max(0, Math.min(200, Math.round(parsed)));
+    if (!Number.isFinite(parsed)) return DEFAULT_MUSIC_VOLUME;
+    return Math.max(0, Math.min(100, Math.round(parsed)));
   } catch {
-    return 65;
+    return DEFAULT_MUSIC_VOLUME;
   }
 }
 
@@ -108,6 +120,120 @@ export function resolveMusicApiBaseUrl(signalingUrl?: string): string {
 
 let activeMusicChannel: RealtimeChannel | null = null;
 let activeMusicChannelRoomId: string | null = null;
+
+// Sincronização NTP simplificada com o relógio do cafofo-server (/health).
+// Impede dessincronia quando o relógio do Windows de dois usuários difere em segundos/minutos.
+const CLOCK_SYNC_REFRESH_MS = 5 * 60 * 1000;
+let serverClockOffsetMs = 0;
+let serverClockSyncedAtMs = 0;
+let serverClockSyncedBaseUrl = "";
+let serverClockSyncInFlight: Promise<number> | null = null;
+let clockRefreshTimer: ReturnType<typeof setInterval> | null = null;
+
+export function getSyncedMusicNowMs(): number {
+  return Math.round(Date.now() + serverClockOffsetMs);
+}
+
+async function probeServerTimeOffsetOnce(
+  baseUrl: string,
+): Promise<{ offsetMs: number; rttMs: number } | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3500);
+  try {
+    const t0 = Date.now();
+    const resp = await fetch(`${baseUrl}/health`, {
+      method: "GET",
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    const t1 = Date.now();
+    if (!resp.ok) return null;
+    const rttMs = Math.max(0, t1 - t0);
+
+    let serverTimeMs: number | null = null;
+    try {
+      const json = (await resp.json()) as { server_time_ms?: unknown };
+      if (
+        typeof json?.server_time_ms === "number" &&
+        Number.isFinite(json.server_time_ms) &&
+        json.server_time_ms > 1_600_000_000_000
+      ) {
+        serverTimeMs = json.server_time_ms;
+      }
+    } catch {
+      // Fallback para header HTTP Date abaixo
+    }
+
+    if (serverTimeMs === null) {
+      const dateHeader = resp.headers.get("date");
+      if (dateHeader) {
+        const parsed = Date.parse(dateHeader);
+        if (Number.isFinite(parsed) && parsed > 1_600_000_000_000) {
+          serverTimeMs = parsed;
+        }
+      }
+    }
+
+    if (serverTimeMs === null) return null;
+    const midpointLocal = t0 + rttMs / 2;
+    return { offsetMs: serverTimeMs - midpointLocal, rttMs };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function syncServerClock(force = false): Promise<number> {
+  const baseUrl = resolveMusicApiBaseUrl();
+  const now = Date.now();
+  if (
+    !force &&
+    serverClockSyncedAtMs > 0 &&
+    serverClockSyncedBaseUrl === baseUrl &&
+    now - serverClockSyncedAtMs < CLOCK_SYNC_REFRESH_MS
+  ) {
+    return serverClockOffsetMs;
+  }
+  if (serverClockSyncInFlight) {
+    return serverClockSyncInFlight;
+  }
+
+  serverClockSyncInFlight = (async () => {
+    try {
+      // 3 amostras sequenciais: a 1ª aquece TLS/TCP; escolhemos a de menor RTT
+      // (algoritmo de Cristian) para precisão típica de ~10-20 ms mesmo entre RN e SP.
+      let best: { offsetMs: number; rttMs: number } | null = null;
+      for (let i = 0; i < 3; i += 1) {
+        const sample = await probeServerTimeOffsetOnce(baseUrl);
+        if (sample && (!best || sample.rttMs < best.rttMs)) {
+          best = sample;
+        }
+      }
+
+      if (best) {
+        const prevOffset = serverClockOffsetMs;
+        const nextOffset = Math.round(best.offsetMs);
+        serverClockOffsetMs = nextOffset;
+        serverClockSyncedAtMs = Date.now();
+        serverClockSyncedBaseUrl = baseUrl;
+        const deltaMs = Math.abs(nextOffset - prevOffset);
+        useMusicStore.setState((prev) => ({
+          clockSkewMs: nextOffset,
+          seekNonce:
+            prev.current && prev.isPlaying && deltaMs > 1200
+              ? prev.seekNonce + 1
+              : prev.seekNonce,
+        }));
+      }
+      return serverClockOffsetMs;
+    } finally {
+      serverClockSyncInFlight = null;
+    }
+  })();
+
+  return serverClockSyncInFlight;
+}
 
 async function musicApiFetch<T>(
   path: string,
@@ -186,7 +312,10 @@ function broadcastMusicSnapshot(snapshot: MusicRoomSnapshot): void {
     .catch(() => {});
 }
 
-function rowToSnapshot(row: RoomMusicRow): MusicRoomSnapshot {
+function rowToSnapshot(
+  row: RoomMusicRow,
+  now = getSyncedMusicNowMs(),
+): MusicRoomSnapshot {
   return {
     room_id: row.room_id,
     current: row.current_track ?? null,
@@ -194,12 +323,15 @@ function rowToSnapshot(row: RoomMusicRow): MusicRoomSnapshot {
     is_playing: Boolean(row.is_playing),
     started_at_ms: Number(row.started_at_ms) || 0,
     paused_offset_sec: Number(row.paused_offset_sec) || 0,
-    server_now_ms: Date.now(),
+    server_now_ms: now,
     version: Number(row.version) || 1,
   };
 }
 
-function advanceExpiredTracks(snap: MusicRoomSnapshot): {
+function advanceExpiredTracks(
+  snap: MusicRoomSnapshot,
+  now = getSyncedMusicNowMs(),
+): {
   snapshot: MusicRoomSnapshot;
   changed: boolean;
 } {
@@ -211,7 +343,6 @@ function advanceExpiredTracks(snap: MusicRoomSnapshot): {
   let version = snap.version;
   let changed = false;
 
-  const now = Date.now();
   while (isPlaying && current && current.duration_sec > 0) {
     const elapsedSec = Math.max(0, (now - startedAtMs) / 1000);
     if (elapsedSec < current.duration_sec + 4) {
@@ -325,7 +456,7 @@ function buildSnapshotFromState(
     "current" | "queue" | "isPlaying" | "startedAtMs" | "pausedOffsetSec" | "version"
   >,
   roomId: string,
-  now = Date.now(),
+  now = getSyncedMusicNowMs(),
 ): MusicRoomSnapshot {
   return {
     room_id: roomId,
@@ -427,7 +558,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
         isPlaying: snapshot.is_playing,
         startedAtMs: snapshot.started_at_ms,
         pausedOffsetSec: snapshot.paused_offset_sec,
-        clockSkewMs: 0,
+        clockSkewMs: serverClockOffsetMs,
         version: snapshot.version,
         seekNonce: shouldSeek ? prev.seekNonce + 1 : prev.seekNonce,
         playbackStatus: !snapshot.current
@@ -441,7 +572,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
           ? 0
           : shouldSeek
             ? snapshot.is_playing
-              ? Math.max(0, (Date.now() - snapshot.started_at_ms) / 1000)
+              ? Math.max(0, (getSyncedMusicNowMs() - snapshot.started_at_ms) / 1000)
               : snapshot.paused_offset_sec
             : prev.actualPositionSec,
         actualDurationSec: trackChanged
@@ -490,7 +621,22 @@ export const useMusicStore = create<MusicState>((set, get) => ({
       error: null,
     });
 
+    if (clockRefreshTimer) {
+      clearInterval(clockRefreshTimer);
+      clockRefreshTimer = null;
+    }
+
     if (!roomId) return;
+
+    // Sincroniza relógio com o servidor antes de aplicar o estado da sala
+    await syncServerClock(true);
+    if (get().boundRoomId !== roomId) return;
+
+    clockRefreshTimer = setInterval(() => {
+      if (get().boundRoomId) {
+        void syncServerClock(true);
+      }
+    }, CLOCK_SYNC_REFRESH_MS);
 
     try {
       const supabase = getSupabaseClientOrThrow();
@@ -610,11 +756,13 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     set({ loadingAction: true, error: null });
     try {
       // Aguarda o áudio ficar pronto em cache no servidor ANTES de iniciar o
-      // relógio (started_at_ms), garantindo que todos comecem exatamente do 0:00.
+      // relógio (started_at_ms), garantindo que todos comecem juntos do 0:00.
+      // Em paralelo garante que o relógio local está calibrado com o servidor.
       if (likelyStartsImmediately) {
-        await prepareVideoAudio(nextTrack.video_id);
+        await Promise.all([prepareVideoAudio(nextTrack.video_id), syncServerClock()]);
       } else {
         prewarmVideoAudio(nextTrack.video_id);
+        await syncServerClock();
       }
 
       // Relê o estado mais recente após o download para nunca sobrescrever
@@ -628,12 +776,12 @@ export const useMusicStore = create<MusicState>((set, get) => ({
         base: MusicRoomSnapshot,
         baseDbVersion: number,
       ): { snapshot: MusicRoomSnapshot; startedNow: boolean } => {
-        const freshAdvanced = advanceExpiredTracks(base).snapshot;
+        const readyNow = getSyncedMusicNowMs();
+        const freshAdvanced = advanceExpiredTracks(base, readyNow).snapshot;
         const startsNow = !freshAdvanced.current;
         if (!startsNow && freshAdvanced.queue.length >= MAX_QUEUE_LEN) {
           throw new Error(`Fila cheia (máximo de ${MAX_QUEUE_LEN} músicas).`);
         }
-        const readyNow = Date.now();
         const nextVersion = Math.max(baseDbVersion, freshAdvanced.version) + 1;
         return {
           startedNow: startsNow,
@@ -676,7 +824,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
           conflict.current?.track_uid === nextTrack.track_uid ||
           conflict.queue.some((t) => t.track_uid === nextTrack.track_uid);
         if (alreadyPresent) {
-          get().applySnapshot(conflict, { forceSeek: true });
+          get().applySnapshot(conflict);
         } else {
           const retry = buildEnqueuedSnapshot(conflict, conflict.version);
           get().applySnapshot(retry.snapshot, { forceSeek: retry.startedNow });
@@ -686,7 +834,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
             conflict.version,
           );
           if (secondConflict) {
-            get().applySnapshot(secondConflict, { forceSeek: true });
+            get().applySnapshot(secondConflict);
           }
         }
       }
@@ -700,12 +848,13 @@ export const useMusicStore = create<MusicState>((set, get) => ({
   },
 
   togglePlayPause: async () => {
+    await syncServerClock();
     const state = get();
     const roomId = state.boundRoomId;
     if (!roomId || !state.current) return;
 
     const prevDbVersion = state.version;
-    const now = Date.now();
+    const now = getSyncedMusicNowMs();
     const curPos = state.getEstimatedPositionSec();
     const nextPlaying = !state.isPlaying;
     const nextSnapshot: MusicRoomSnapshot = {
@@ -751,7 +900,9 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     set({ loadingAction: true, error: null });
     try {
       if (candidateNext) {
-        await prepareVideoAudio(candidateNext.video_id);
+        await Promise.all([prepareVideoAudio(candidateNext.video_id), syncServerClock()]);
+      } else {
+        await syncServerClock();
       }
 
       // Relê o estado após o prepare para impedir pulos duplicados (stampede)
@@ -780,7 +931,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
       const prevDbVersion = latest.version;
       const nextQueue = [...latest.queue];
       const nextTrack = nextQueue.shift() ?? null;
-      const readyNow = Date.now();
+      const readyNow = getSyncedMusicNowMs();
       const nextSnapshot: MusicRoomSnapshot = {
         room_id: roomId,
         current: nextTrack,
@@ -806,6 +957,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
   },
 
   seekTo: async (targetSec) => {
+    await syncServerClock();
     const state = get();
     const roomId = state.boundRoomId;
     if (!roomId || !state.current) return;
@@ -819,7 +971,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
       0,
       maxDur > 0 ? Math.min(maxDur - 0.5, targetSec) : targetSec,
     );
-    const now = Date.now();
+    const now = getSyncedMusicNowMs();
     const nextSnapshot: MusicRoomSnapshot = {
       room_id: roomId,
       current: state.current,
@@ -855,7 +1007,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     const nextQueue = state.queue.filter((t) => t.track_uid !== trackUid);
     if (nextQueue.length === state.queue.length) return;
 
-    const now = Date.now();
+    const now = getSyncedMusicNowMs();
     const nextSnapshot: MusicRoomSnapshot = {
       room_id: roomId,
       current: state.current,
@@ -873,7 +1025,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
       broadcastMusicSnapshot(nextSnapshot);
       const conflict = await persistRoomSnapshot(nextSnapshot, prevDbVersion);
       if (conflict) {
-        get().applySnapshot(conflict, { forceSeek: true });
+        get().applySnapshot(conflict);
       }
     } catch (err) {
       set({ error: err instanceof Error ? err.message : String(err) });
@@ -888,7 +1040,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     if (!roomId) return;
 
     const prevDbVersion = state.version;
-    const now = Date.now();
+    const now = getSyncedMusicNowMs();
     const nextSnapshot: MusicRoomSnapshot = {
       room_id: roomId,
       current: null,
@@ -916,7 +1068,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
   },
 
   setVolume: (volumePercent) => {
-    const clamped = Math.max(0, Math.min(200, Math.round(volumePercent)));
+    const clamped = Math.max(0, Math.min(100, Math.round(volumePercent)));
     saveMusicVolume(clamped);
     set({ volume: clamped });
   },
@@ -955,7 +1107,7 @@ export const useMusicStore = create<MusicState>((set, get) => ({
     const s = get();
     if (!s.current) return 0;
     if (!s.isPlaying) return Math.max(0, s.pausedOffsetSec);
-    const elapsed = Math.max(0, (Date.now() - s.startedAtMs) / 1000);
+    const elapsed = Math.max(0, (getSyncedMusicNowMs() - s.startedAtMs) / 1000);
     const maxDur = s.actualDurationSec || s.current.duration_sec;
     if (maxDur > 0) {
       return Math.min(maxDur, elapsed);

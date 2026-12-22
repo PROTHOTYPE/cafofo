@@ -18,13 +18,54 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 
-const MAX_CACHED_AUDIO_FILES: usize = 20;
+const DEFAULT_MAX_CACHED_AUDIO_FILES: usize = 20;
+const DEFAULT_MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+const DEFAULT_CACHE_TTL_SECS: u64 = 24 * 60 * 60; // 24 horas
+const STALE_PART_FILE_TTL: Duration = Duration::from_secs(10 * 60);
+const CACHE_JANITOR_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const SEARCH_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(10);
 const MAX_SEARCHES_PER_WINDOW: usize = 6;
 const PREPARE_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(10);
 const MAX_PREPARES_PER_WINDOW: usize = 10;
 const MAX_CONCURRENT_YTDLP_SEARCHES: usize = 2;
 const SEARCH_PERMIT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy)]
+struct CacheEvictionPolicy {
+    max_files: usize,
+    max_bytes: u64,
+    ttl: Duration,
+    stale_part_ttl: Duration,
+}
+
+impl CacheEvictionPolicy {
+    fn from_env() -> Self {
+        let max_files = std::env::var("CAFOFO_MUSIC_CACHE_MAX_FILES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_MAX_CACHED_AUDIO_FILES);
+        let max_bytes = std::env::var("CAFOFO_MUSIC_CACHE_MAX_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .map(|mb| mb.saturating_mul(1024 * 1024))
+            .unwrap_or(DEFAULT_MAX_CACHE_BYTES);
+        let ttl = std::env::var("CAFOFO_MUSIC_CACHE_TTL_HOURS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .map(|h| Duration::from_secs(h.saturating_mul(3600)))
+            .unwrap_or(Duration::from_secs(DEFAULT_CACHE_TTL_SECS));
+
+        Self {
+            max_files,
+            max_bytes,
+            ttl,
+            stale_part_ttl: STALE_PART_FILE_TTL,
+        }
+    }
+}
 
 fn music_cache_dir() -> PathBuf {
     std::env::temp_dir().join("cafofo-music")
@@ -541,12 +582,30 @@ fn content_type_for_ext(ext: &str) -> &'static str {
     }
 }
 
+async fn touch_file_mtime(path: PathBuf) {
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+            let _ = file.set_modified(SystemTime::now());
+        }
+    })
+    .await;
+}
+
 async fn find_cached_audio_file(video_id: &str) -> Option<CachedAudioFile> {
     let cache_dir = music_cache_dir();
+    let policy = CacheEvictionPolicy::from_env();
+    let now = SystemTime::now();
+
     for ext in ["m4a", "mp4", "webm", "mp3", "ogg"] {
         let candidate = cache_dir.join(format!("{video_id}.{ext}"));
         if let Ok(meta) = tokio::fs::metadata(&candidate).await {
             if meta.len() > 4096 {
+                let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+                if now.duration_since(modified).unwrap_or(Duration::ZERO) >= policy.ttl {
+                    let _ = tokio::fs::remove_file(&candidate).await;
+                    continue;
+                }
+                touch_file_mtime(candidate.clone()).await;
                 return Some(CachedAudioFile {
                     path: candidate,
                     content_type: content_type_for_ext(ext),
@@ -557,32 +616,93 @@ async fn find_cached_audio_file(video_id: &str) -> Option<CachedAudioFile> {
     None
 }
 
-async fn prune_music_cache_if_needed() {
-    let cache_dir = music_cache_dir();
-    let Ok(mut rd) = tokio::fs::read_dir(&cache_dir).await else {
-        return;
+async fn prune_music_cache_dir(
+    cache_dir: &FsPath,
+    policy: CacheEvictionPolicy,
+    now: SystemTime,
+) -> usize {
+    let Ok(mut rd) = tokio::fs::read_dir(cache_dir).await else {
+        return 0;
     };
-    let mut entries: Vec<(PathBuf, SystemTime)> = Vec::new();
+
+    let mut removed = 0usize;
+    let mut entries: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
     while let Ok(Some(ent)) = rd.next_entry().await {
         let path = ent.path();
-        let name = ent.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str.contains(".part.") {
+        let Ok(meta) = ent.metadata().await else {
+            continue;
+        };
+        if !meta.is_file() {
             continue;
         }
-        if let Ok(meta) = ent.metadata().await {
-            let modified = meta.modified().unwrap_or(UNIX_EPOCH);
-            entries.push((path, modified));
+
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        let age = now.duration_since(modified).unwrap_or(Duration::ZERO);
+        let name = ent.file_name();
+        let name_str = name.to_string_lossy();
+
+        if name_str.contains(".part.") {
+            if age >= policy.stale_part_ttl && tokio::fs::remove_file(&path).await.is_ok() {
+                removed += 1;
+            }
+            continue;
+        }
+
+        if age >= policy.ttl {
+            if tokio::fs::remove_file(&path).await.is_ok() {
+                removed += 1;
+            }
+            continue;
+        }
+
+        let size = meta.len();
+        total_bytes = total_bytes.saturating_add(size);
+        entries.push((path, modified, size));
+    }
+
+    // Ordena do menos recentemente acessado (LRU) para o mais recente
+    entries.sort_by_key(|(_, mtime, _)| *mtime);
+
+    let mut remaining = entries.len();
+    for (path, _, size) in entries {
+        let exceeds_files = remaining > policy.max_files;
+        let exceeds_bytes = remaining > 1 && total_bytes > policy.max_bytes;
+        if !exceeds_files && !exceeds_bytes {
+            break;
+        }
+        if tokio::fs::remove_file(&path).await.is_ok() {
+            removed += 1;
+            remaining = remaining.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(size);
         }
     }
-    if entries.len() <= MAX_CACHED_AUDIO_FILES {
-        return;
+
+    removed
+}
+
+async fn prune_music_cache_if_needed() {
+    let cache_dir = music_cache_dir();
+    let policy = CacheEvictionPolicy::from_env();
+    let removed = prune_music_cache_dir(&cache_dir, policy, SystemTime::now()).await;
+    if removed > 0 {
+        tracing::info!(removed, "pruned expired/LRU cached music files");
     }
-    entries.sort_by_key(|(_, mtime)| *mtime);
-    let remove_count = entries.len().saturating_sub(MAX_CACHED_AUDIO_FILES);
-    for (path, _) in entries.into_iter().take(remove_count) {
-        let _ = tokio::fs::remove_file(path).await;
-    }
+}
+
+/// Inicia limpeza periódica em background do cache de áudio em disco (TTL + LRU + `.part` órfãos).
+pub fn spawn_cache_janitor() {
+    tokio::spawn(async {
+        prune_music_cache_if_needed().await;
+        let mut interval = tokio::time::interval(CACHE_JANITOR_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await; // consome o tick imediato
+        loop {
+            interval.tick().await;
+            prune_music_cache_if_needed().await;
+        }
+    });
 }
 
 async fn download_audio_to_cache(video_id: &str) -> Result<CachedAudioFile, String> {
@@ -1033,5 +1153,48 @@ mod tests {
         let _ = std::fs::remove_file(&temp_cookies);
         assert_eq!(cookie_args.len(), 2);
         assert_eq!(cookie_args[0], "--cookies");
+    }
+
+    #[tokio::test]
+    async fn prunes_music_cache_by_ttl_stale_parts_bytes_and_lru_count() {
+        let dir = std::env::temp_dir().join(format!(
+            "cafofo-music-prune-test-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp cache dir");
+
+        let now = SystemTime::now();
+        let write_with_age = |name: &str, size: usize, age: Duration| {
+            let p = dir.join(name);
+            let f = std::fs::File::create(&p).expect("create test file");
+            f.set_len(size as u64).expect("set file len");
+            f.set_modified(now - age).expect("set mtime");
+            p
+        };
+
+        let expired = write_with_age("expired0001.m4a", 100, Duration::from_secs(25 * 3600));
+        let stale_part = write_with_age("stuck000001.part.abc.m4a", 100, Duration::from_secs(900));
+        let active_part = write_with_age("active00001.part.xyz.m4a", 100, Duration::from_secs(30));
+        let oldest_lru = write_with_age("track000001.m4a", 600, Duration::from_secs(3600));
+        let middle_lru = write_with_age("track000002.m4a", 600, Duration::from_secs(1800));
+        let newest_lru = write_with_age("track000003.m4a", 600, Duration::from_secs(60));
+
+        let policy = CacheEvictionPolicy {
+            max_files: 5,
+            max_bytes: 1200, // cabe no máximo 2 faixas de 600 bytes
+            ttl: Duration::from_secs(24 * 3600),
+            stale_part_ttl: Duration::from_secs(600),
+        };
+
+        let removed = prune_music_cache_dir(&dir, policy, now).await;
+        assert_eq!(removed, 3);
+        assert!(!expired.exists(), "expired track should be removed");
+        assert!(!stale_part.exists(), "stale .part file should be removed");
+        assert!(active_part.exists(), "fresh in-flight .part file must be kept");
+        assert!(!oldest_lru.exists(), "oldest LRU track should be evicted for byte budget");
+        assert!(middle_lru.exists(), "second newest track should remain");
+        assert!(newest_lru.exists(), "newest track should remain");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

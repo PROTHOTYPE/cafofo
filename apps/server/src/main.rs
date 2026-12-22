@@ -4,7 +4,7 @@ mod state;
 mod ws;
 
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
 use axum::http::{header, Method, StatusCode};
@@ -17,8 +17,8 @@ use tracing_subscriber::EnvFilter;
 
 use crate::auth::{LiveKitConfig, SupabaseAuth};
 use crate::music::{
-    prepare_music_handler, search_music_handler, stream_music_handler, ytdlp_cookies_configured,
-    ytdlp_pot_configured,
+    prepare_music_handler, search_music_handler, spawn_cache_janitor, stream_music_handler,
+    ytdlp_cookies_configured, ytdlp_pot_configured,
 };
 use crate::state::AppState;
 use crate::ws::ws_handler;
@@ -29,10 +29,19 @@ struct HealthResponse {
     service: &'static str,
     active_rooms: usize,
     grace_period_ms: u64,
+    server_time_ms: u64,
     supabase_auth_configured: bool,
     livekit_configured: bool,
     ytdlp_pot_configured: bool,
     ytdlp_cookies_configured: bool,
+}
+
+fn current_server_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
 }
 
 async fn health_handler(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
@@ -45,6 +54,7 @@ async fn health_handler(State(state): State<AppState>) -> (StatusCode, Json<Heal
             service: "cafofo-server",
             active_rooms,
             grace_period_ms,
+            server_time_ms: current_server_time_ms(),
             supabase_auth_configured: state.auth.is_configured(),
             livekit_configured: !state.livekit.api_key.is_empty()
                 && !state.livekit.api_secret.is_empty(),
@@ -133,6 +143,7 @@ async fn main() {
     };
 
     let app_state = AppState::new(Duration::from_millis(grace_period_ms), auth, livekit);
+    spawn_cache_janitor();
 
     let app = Router::new()
         .route("/health", get(health_handler))
@@ -168,4 +179,15 @@ async fn main() {
     axum::serve(listener, app)
         .await
         .expect("axum server terminated unexpectedly");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_time_ms_returns_valid_unix_epoch_millis() {
+        let now_ms = current_server_time_ms();
+        assert!(now_ms > 1_700_000_000_000);
+    }
 }

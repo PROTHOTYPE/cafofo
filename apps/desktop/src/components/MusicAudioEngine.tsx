@@ -1,5 +1,10 @@
 import { useEffect, useRef } from "react";
-import { useAuthStore, useMusicStore, useVoiceStore } from "@cafofo/core-logic";
+import {
+  musicVolumePercentToGain,
+  useAuthStore,
+  useMusicStore,
+  useVoiceStore,
+} from "@cafofo/core-logic";
 import {
   getCurrentAudioOutputSinkId,
   getSharedAudioContext,
@@ -35,6 +40,7 @@ export function MusicAudioEngine() {
   const retainedCtxRef = useRef(false);
   const loadedTrackKeyRef = useRef<string | null>(null);
   const pendingSeekAppliedRef = useRef(false);
+  const postPlaySyncDoneRef = useRef(false);
   const retryCountRef = useRef(0);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const endedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -115,11 +121,11 @@ export function MusicAudioEngine() {
     return false;
   };
 
-  // Aplica volume (0%-100% nativo, >100%-200% com GainNode) e estado deafen ao vivo
+  // Aplica curva perceptual de volume (0%-100% nativo) e estado deafen ao vivo
   useEffect(() => {
     const el = audioRef.current;
     if (!el) return;
-    const target = deafened ? 0 : Math.max(0, Math.min(2, volume / 100));
+    const target = deafened ? 0 : musicVolumePercentToGain(volume);
     maybeAttachBoostGraph(el, target);
   }, [volume, deafened, current?.track_uid, isPlaying]);
 
@@ -177,7 +183,7 @@ export function MusicAudioEngine() {
   // Carrega a faixa apenas quando mudar sala, track_uid ou retryNonce (NUNCA ao adicionar item na fila)
   useEffect(() => {
     const el = ensureAudioElement();
-    const targetVol = deafened ? 0 : Math.max(0, Math.min(2, volume / 100));
+    const targetVol = deafened ? 0 : musicVolumePercentToGain(volume);
     maybeAttachBoostGraph(el, targetVol);
 
     if (retryTimerRef.current) {
@@ -215,6 +221,7 @@ export function MusicAudioEngine() {
 
     loadedTrackKeyRef.current = trackKey;
     pendingSeekAppliedRef.current = false;
+    postPlaySyncDoneRef.current = false;
     retryCountRef.current = 0;
 
     const loadAndPlay = () => {
@@ -230,7 +237,7 @@ export function MusicAudioEngine() {
         pendingSeekAppliedRef.current = true;
         const est = getEstimatedPositionSec();
         setPlaybackMetrics({ durationSec: el.duration });
-        if (est >= 1 && est < el.duration - 1) {
+        if (est >= 0.35 && est < el.duration - 0.8) {
           try {
             el.currentTime = est;
           } catch {
@@ -259,6 +266,24 @@ export function MusicAudioEngine() {
 
       el.onplaying = () => {
         retryCountRef.current = 0;
+        // Compensação única pós-buffer: se o carregamento inicial demorou (ex.: latência
+        // entre regiões diferentes), encaixa o player exatamente na posição sincronizada da sala.
+        if (
+          !postPlaySyncDoneRef.current &&
+          Number.isFinite(el.duration) &&
+          el.duration > 1
+        ) {
+          postPlaySyncDoneRef.current = true;
+          const est = getEstimatedPositionSec();
+          const target = Math.min(el.duration - 0.6, Math.max(0, est));
+          if (Math.abs(el.currentTime - target) > 1.0) {
+            try {
+              el.currentTime = target;
+            } catch {
+              // ignore seek error
+            }
+          }
+        }
         setPlaybackMetrics({
           status: "playing",
           positionSec: el.currentTime,
@@ -328,6 +353,18 @@ export function MusicAudioEngine() {
           latest.current?.track_uid === current.track_uid &&
           latest.isPlaying
         ) {
+          // Proteção contra corte prematuro: se o relógio sincronizado da sala ainda
+          // indica muito tempo restante na faixa, não deixa um cliente adiantado pular
+          // a música pela metade para os outros participantes.
+          const expectedDur = Math.max(
+            Number.isFinite(el.duration) ? el.duration : 0,
+            current.duration_sec || 0,
+          );
+          const syncedPos = getEstimatedPositionSec();
+          if (expectedDur > 15 && syncedPos < expectedDur - 6) {
+            return;
+          }
+
           const selfId = useAuthStore.getState().user?.id ?? null;
           const activePeerIds = Object.values(useVoiceStore.getState().peers)
             .filter((p) => !p.reconnecting)
@@ -339,10 +376,11 @@ export function MusicAudioEngine() {
               ? current.requested_by_id
               : (activePeerIds[0] ?? selfId);
           const isLeader = Boolean(selfId && leaderId === selfId);
-          // Líder determinístico avança em 150ms; demais peers aguardam 3-4s como fallback
+          // Líder determinístico aguarda 350ms (para o último compasso terminar em todos);
+          // demais peers aguardam 3.5-4.5s como fallback caso o líder desconecte.
           const delayMs = isLeader
-            ? 150
-            : 3000 + Math.floor(Math.random() * 1000);
+            ? 350
+            : 3500 + Math.floor(Math.random() * 1000);
 
           if (endedTimerRef.current) {
             clearTimeout(endedTimerRef.current);
@@ -380,10 +418,13 @@ export function MusicAudioEngine() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [boundRoomId, current?.track_uid, retryNonce]);
 
-  // Play / Pause sem recarregar o arquivo de áudio
+  // Play / Pause sem recarregar o arquivo de áudio.
+  // IMPORTANTE: depende de `current?.track_uid` (e NÃO do objeto `current`), para que
+  // adicionar/remover faixas na fila nunca dispare re-seek ou retroceda a música atual.
+  const currentTrackUid = current?.track_uid ?? null;
   useEffect(() => {
     const el = audioRef.current;
-    if (!el || !boundRoomId || !current || !el.src) return;
+    if (!el || !boundRoomId || !currentTrackUid || !el.src) return;
 
     if (!isPlaying) {
       el.pause();
@@ -421,16 +462,16 @@ export function MusicAudioEngine() {
     }
   }, [
     boundRoomId,
-    current,
+    currentTrackUid,
     isPlaying,
     getEstimatedPositionSec,
     setPlaybackMetrics,
   ]);
 
-  // Seek instantâneo (quando alguém arrasta/clica na barra de progresso)
+  // Seek instantâneo (quando alguém arrasta/clica na barra de progresso ou após calibração de relógio)
   useEffect(() => {
     const el = audioRef.current;
-    if (!el || !boundRoomId || !current || seekNonce === 0) return;
+    if (!el || !boundRoomId || !currentTrackUid || seekNonce === 0) return;
     if (!Number.isFinite(el.duration) || el.duration <= 0) return;
 
     const target = getEstimatedPositionSec();
@@ -443,7 +484,13 @@ export function MusicAudioEngine() {
         // ignore
       }
     }
-  }, [seekNonce, boundRoomId, current, getEstimatedPositionSec, setPlaybackMetrics]);
+  }, [
+    seekNonce,
+    boundRoomId,
+    currentTrackUid,
+    getEstimatedPositionSec,
+    setPlaybackMetrics,
+  ]);
 
   // Limpeza ao desmontar
   useEffect(() => {

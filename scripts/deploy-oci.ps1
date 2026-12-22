@@ -157,7 +157,7 @@ $sshRunArgs = @("-o", "StrictHostKeyChecking=accept-new")
 if ($SshKeyPath) {
   $sshRunArgs += @("-i", $SshKeyPath)
 }
-$sshRunArgs += @($ServerHost, "bash -s")
+$sshRunArgs += @($ServerHost, "tr -d '\r' | bash -s")
 
 $deployOutput = $remoteDeployScript | & ssh @sshRunArgs
 if ($LASTEXITCODE -ne 0) {
