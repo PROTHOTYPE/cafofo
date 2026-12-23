@@ -40,6 +40,14 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import {
+  formatChatDayDividerLabel,
+  formatMessageCompactTime,
+  formatMessageFullTooltip,
+  formatMessageHeaderTimestamp,
+  getCalendarDayKey,
+  useCalendarDayReference,
+} from "../lib/chatTimestamps";
 import { copyPlainText } from "../lib/clipboard";
 import { resolveGameIconUrl, useGameIcons } from "../lib/gameIcons";
 import { buildMemberCardData } from "./MemberContextMenu";
@@ -127,6 +135,7 @@ export function DirectChatPanel({
   );
   const [readyDmId, setReadyDmId] = useState<string | null>(null);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  const todayRef = useCalendarDayReference();
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const feedRef = useRef<HTMLDivElement | null>(null);
@@ -475,17 +484,20 @@ export function DirectChatPanel({
 
         {messages.map((msg, idx) => {
           const prevMsg = idx > 0 ? messages[idx - 1] : null;
+          const msgDate = new Date(msg.created_at);
+          const prevDate = prevMsg ? new Date(prevMsg.created_at) : null;
+          const dayChanged =
+            !prevDate ||
+            getCalendarDayKey(msgDate) !== getCalendarDayKey(prevDate);
           const authorChanged = Boolean(
             prevMsg && prevMsg.author_id !== msg.author_id,
           );
-          const timeDiffMs = prevMsg
-            ? Math.abs(
-                new Date(msg.created_at).getTime() -
-                  new Date(prevMsg.created_at).getTime(),
-              )
+          const timeDiffMs = prevDate
+            ? Math.abs(msgDate.getTime() - prevDate.getTime())
             : Infinity;
           const isGrouped = Boolean(
             prevMsg &&
+              !dayChanged &&
               prevMsg.author_id === msg.author_id &&
               timeDiffMs < GROUP_WINDOW_MS &&
               !msg.reply_to_id,
@@ -496,15 +508,30 @@ export function DirectChatPanel({
             msg.author?.username ??
             msg.author_id.slice(0, 8);
           const initials = authorName.slice(0, 2).toUpperCase();
-          const timeFormatted = new Date(msg.created_at).toLocaleTimeString(
-            [],
-            { hour: "2-digit", minute: "2-digit" },
+          const compactTime = formatMessageCompactTime(msgDate);
+          const headerTimestamp = formatMessageHeaderTimestamp(
+            msgDate,
+            todayRef,
           );
+          const fullTooltip = formatMessageFullTooltip(msgDate);
+          const dayDividerLabel = dayChanged
+            ? formatChatDayDividerLabel(msgDate, todayRef)
+            : "";
           const isAuthor = msg.author_id === userId;
 
           return (
             <div key={msg.id}>
-              {authorChanged && (
+              {dayChanged && dayDividerLabel && (
+                <div className="my-3.5 flex items-center gap-3 select-none">
+                  <span className="h-px flex-1 bg-gradient-to-r from-transparent via-white/[0.08] to-white/[0.12]" />
+                  <span className="px-2.5 py-0.5 rounded-full bg-[#101014] hairline-box text-[10px] font-mono font-medium tracking-wide text-[#A1A1AA] shrink-0">
+                    {dayDividerLabel}
+                  </span>
+                  <span className="h-px flex-1 bg-gradient-to-r from-white/[0.12] via-white/[0.08] to-transparent" />
+                </div>
+              )}
+
+              {authorChanged && !dayChanged && (
                 <div className="my-2.5 h-px w-full bg-gradient-to-r from-white/[0.10] via-white/[0.04] to-transparent" />
               )}
 
@@ -580,8 +607,11 @@ export function DirectChatPanel({
                     <div className="flex items-start gap-3">
                       <div className="w-9 shrink-0 flex justify-center">
                         {isGrouped ? (
-                          <span className="w-9 text-right pr-0.5 pt-1 font-mono text-[10px] leading-none text-zinc-600 opacity-0 group-hover:opacity-100 transition-opacity select-none tabular-nums">
-                            {timeFormatted}
+                          <span
+                            title={fullTooltip}
+                            className="w-9 text-right pr-0.5 pt-1 font-mono text-[10px] leading-none text-zinc-600 opacity-0 group-hover:opacity-100 transition-opacity select-none tabular-nums"
+                          >
+                            {compactTime}
                           </span>
                         ) : (
                           <div className="pt-0.5">
@@ -610,11 +640,18 @@ export function DirectChatPanel({
                             >
                               {authorName}
                             </span>
-                            <span className="font-mono text-[10px] text-[#71717A] tabular-nums">
-                              {timeFormatted}
-                            </span>
+                            <time
+                              dateTime={msg.created_at}
+                              title={fullTooltip}
+                              className="font-mono text-[10px] text-[#71717A] tabular-nums"
+                            >
+                              {headerTimestamp}
+                            </time>
                             {msg.edited_at && (
-                              <span className="font-mono text-[10px] text-[#71717A]">
+                              <span
+                                title={`Editada em ${formatMessageFullTooltip(new Date(msg.edited_at))}`}
+                                className="font-mono text-[10px] text-[#71717A]"
+                              >
                                 (editada)
                               </span>
                             )}
