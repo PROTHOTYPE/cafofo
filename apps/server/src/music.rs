@@ -75,6 +75,42 @@ fn ytdlp_cache_dir() -> PathBuf {
     std::env::temp_dir().join("yt-dlp-cache")
 }
 
+/// Cópia temporária gravável de `cookies.txt` para cada invocação do `yt-dlp`.
+/// Evita `OSError: Read-only file system` quando `/etc/cafofo` está montado `:ro`
+/// no Docker e impede corrupção por escritas concorrentes no arquivo original.
+struct TempCookiesGuard {
+    path: PathBuf,
+}
+
+impl TempCookiesGuard {
+    fn copy_from(source: &FsPath) -> Option<Self> {
+        let dest = std::env::temp_dir().join(format!(
+            "cafofo-ytdlp-cookies-{}.txt",
+            Uuid::new_v4().simple()
+        ));
+        if let Err(err) = std::fs::copy(source, &dest) {
+            tracing::warn!(
+                source = %source.display(),
+                %err,
+                "failed to create writable temp copy of cookies file; falling back to source path"
+            );
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600));
+        }
+        Some(Self { path: dest })
+    }
+}
+
+impl Drop for TempCookiesGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct YtdlpRuntimeConfig {
     pot_provider_url: Option<String>,
@@ -99,7 +135,7 @@ impl YtdlpRuntimeConfig {
         }
     }
 
-    fn extra_args(&self) -> Vec<String> {
+    fn extra_args_with_cookies(&self, cookies_override: Option<&FsPath>) -> Vec<String> {
         let mut args = Vec::new();
         if let Some(ref pot_url) = self.pot_provider_url {
             args.push("--extractor-args".to_string());
@@ -109,7 +145,10 @@ impl YtdlpRuntimeConfig {
             args.push("--js-runtimes".to_string());
             args.push(js_rt.clone());
         }
-        if let Some(ref cookies) = self.cookies_file {
+        if let Some(override_path) = cookies_override {
+            args.push("--cookies".to_string());
+            args.push(override_path.to_string_lossy().to_string());
+        } else if let Some(ref cookies) = self.cookies_file {
             if FsPath::new(cookies).is_file() {
                 args.push("--cookies".to_string());
                 args.push(cookies.clone());
@@ -126,6 +165,11 @@ impl YtdlpRuntimeConfig {
         }
         args
     }
+
+    #[cfg(test)]
+    fn extra_args(&self) -> Vec<String> {
+        self.extra_args_with_cookies(None)
+    }
 }
 
 pub fn ytdlp_pot_configured() -> bool {
@@ -139,11 +183,19 @@ pub fn ytdlp_cookies_configured() -> bool {
         .is_some_and(|p| FsPath::new(p).is_file())
 }
 
-fn apply_ytdlp_runtime_args(cmd: &mut Command) {
+fn apply_ytdlp_runtime_args(cmd: &mut Command) -> Option<TempCookiesGuard> {
     let cfg = YtdlpRuntimeConfig::from_env();
-    for arg in cfg.extra_args() {
+    let guard = cfg
+        .cookies_file
+        .as_deref()
+        .map(FsPath::new)
+        .filter(|p| p.is_file())
+        .and_then(TempCookiesGuard::copy_from);
+    let override_path = guard.as_ref().map(|g| g.path.as_path());
+    for arg in cfg.extra_args_with_cookies(override_path) {
         cmd.arg(arg);
     }
+    guard
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -462,7 +514,7 @@ pub async fn search_music_handler(
             .arg(&ytdlp_cache)
             .arg("--extractor-args")
             .arg("youtube:player_client=android,tv_embedded,web");
-        apply_ytdlp_runtime_args(&mut cmd);
+        let _cookies_guard = apply_ytdlp_runtime_args(&mut cmd);
         cmd.arg(&watch_url);
 
         let output = tokio::time::timeout(Duration::from_secs(12), cmd.output()).await;
@@ -529,7 +581,7 @@ pub async fn search_music_handler(
         .arg("--no-warnings")
         .arg("--cache-dir")
         .arg(&ytdlp_cache);
-    apply_ytdlp_runtime_args(&mut search_cmd);
+    let _cookies_guard = apply_ytdlp_runtime_args(&mut search_cmd);
     search_cmd.arg(&search_arg);
 
     let output = tokio::time::timeout(Duration::from_secs(15), search_cmd.output())
@@ -732,7 +784,7 @@ async fn download_audio_to_cache(video_id: &str) -> Result<CachedAudioFile, Stri
         .arg("140/bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio[ext=webm]/bestaudio/best")
         .arg("-o")
         .arg(&out_template);
-    apply_ytdlp_runtime_args(&mut dl_cmd);
+    let _cookies_guard = apply_ytdlp_runtime_args(&mut dl_cmd);
     dl_cmd.arg(&watch_url);
 
     let output = tokio::time::timeout(Duration::from_secs(45), dl_cmd.output())
@@ -1196,5 +1248,24 @@ mod tests {
         assert!(newest_lru.exists(), "newest track should remain");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_cookies_guard_copies_and_cleans_up_on_drop() {
+        let source = std::env::temp_dir().join(format!(
+            "cafofo-src-cookies-{}.txt",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::write(&source, "# Netscape HTTP Cookie File\n").expect("write source cookies");
+
+        let copied_path = {
+            let guard = TempCookiesGuard::copy_from(&source).expect("copy temp cookies");
+            assert!(guard.path.is_file());
+            assert_ne!(guard.path, source);
+            guard.path.clone()
+        };
+
+        assert!(!copied_path.exists(), "temp cookies file must be removed on drop");
+        let _ = std::fs::remove_file(&source);
     }
 }

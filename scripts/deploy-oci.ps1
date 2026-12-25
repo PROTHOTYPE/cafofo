@@ -65,7 +65,7 @@ Write-Host " Destino: $ServerHost ($RemoteDir)" -ForegroundColor Gray
 Write-Host "============================================================" -ForegroundColor DarkGray
 
 Write-Host " [1/4] Validando acesso SSH e preparando diretorio remoto..." -ForegroundColor Cyan
-Invoke-Ssh "sudo mkdir -p '$RemoteDir/infra/oci/secrets' && sudo chown -R `$(id -u):`$(id -g) '$RemoteDir'"
+Invoke-Ssh "sudo mkdir -p '$RemoteDir/infra/oci/secrets' && sudo chown -R `$(id -u):`$(id -g) '$RemoteDir' && sudo chown -R 10001:10001 '$RemoteDir/infra/oci/secrets' && sudo chmod 700 '$RemoteDir/infra/oci/secrets'"
 
 Write-Host " [2/4] Enviando codigo-fonte (Cargo workspace + apps/server + infra/oci)..." -ForegroundColor Cyan
 $sshTarArgs = @("-o", "StrictHostKeyChecking=accept-new")

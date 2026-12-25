@@ -24,7 +24,7 @@ ARG TARGETARCH
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg python3 python3-pip unzip \
-    && pip3 install --break-system-packages --no-cache-dir --upgrade yt-dlp bgutil-ytdlp-pot-provider \
+    && pip3 install --break-system-packages --no-cache-dir --upgrade "yt-dlp[default]" bgutil-ytdlp-pot-provider \
     && case "${TARGETARCH}" in \
         arm64) DENO_ARCH="aarch64-unknown-linux-gnu" ;; \
         amd64|"") DENO_ARCH="x86_64-unknown-linux-gnu" ;; \
